@@ -11,10 +11,11 @@ from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import CallbackQuery, Message
 
+import child_manager
 import config
 import db
 import lzt
-from handlers import admin, deposit, home, store
+from handlers import admin, deposit, home, reseller, store
 from utils import check_force_join, esc
 
 os.environ["SSL_CERT_FILE"] = certifi.where()
@@ -115,7 +116,7 @@ async def main() -> None:
     dp.callback_query.outer_middleware(GuardMiddleware())
 
     # Admin first so FSM prompts always win
-    for r in (admin.router, deposit.router, store.router, home.router):
+    for r in (admin.router, deposit.router, reseller.router, store.router, home.router):
         dp.include_router(r)
 
     try:
@@ -129,9 +130,11 @@ async def main() -> None:
                 await bot.set_my_name(name=config.BOT_TITLE)
             except Exception as e:
                 print(f"[bot] set_my_name skipped: {e}")
-        print(f"[bot] @{me.username} ({config.BOT_TITLE}) is running. Owner: {config.OWNER_ID}, Admins: {config.ADMIN_IDS}")
+        await child_manager.start_all_active()
+        print(f"[bot] @{me.username} ({config.BOT_TITLE}) is running. Owner: {config.OWNER_ID}, Admins: {config.ADMIN_IDS}, Child bots: {child_manager.running_count()}")
         await dp.start_polling(bot)
     finally:
+        await child_manager.stop_all()
         if health_runner:
             await health_runner.cleanup()
         await lzt.close_session()

@@ -4,7 +4,7 @@ import math
 from aiogram import F, Router
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, FSInputFile, Message
+from aiogram.types import CallbackQuery, KeyboardButton, Message, ReplyKeyboardMarkup
 
 import db
 from flags import flag_for
@@ -37,6 +37,7 @@ async def build_home(user_id: int, full_name: str):
         [B(tr(lang, "btn_purchase"), "store:servers", style="primary")],
         [B(tr(lang, "btn_wallet"), "home:wallet", style="success"), B(tr(lang, "btn_deposit"), "dep:start", style="success")],
         [B(tr(lang, "btn_orders"), "home:orders:0", style="primary"), B(tr(lang, "btn_sales"), "home:sales", style="primary")],
+        [B(tr(lang, "btn_reseller"), "res:home", style="success")],
     ]
     if sup_url:
         rows.append([B(tr(lang, "btn_support"), url=sup_url, style="danger")])
@@ -44,6 +45,19 @@ async def build_home(user_id: int, full_name: str):
     if db.is_admin(user_id):
         rows.append([B(tr(lang, "btn_admin"), "adm:home", style="danger")])
     return text, KB(*rows)
+
+
+def build_bottom_menu() -> ReplyKeyboardMarkup:
+    """Persistent bottom reply keyboard matching TG_X_STOREZBOT buttons + Reseller Panel."""
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="📲 Purchase Accounts"), KeyboardButton(text="👛 My Wallet")],
+            [KeyboardButton(text="💳 Deposit"), KeyboardButton(text="💼 Reseller Panel")],
+            [KeyboardButton(text="🛍 My Orders"), KeyboardButton(text="🛒 Sales")],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
 
 
 def build_join_prompt(lang: str = "en"):
@@ -77,6 +91,105 @@ async def send_home(target: CallbackQuery | Message, user_id: int, full_name: st
 async def cmd_start(msg: Message, state: FSMContext) -> None:
     await state.clear()
     await send_home(msg, msg.from_user.id, msg.from_user.full_name)
+    try:
+        await msg.answer("⌨️ Quick menu ready below:", reply_markup=build_bottom_menu())
+    except Exception:
+        pass
+
+
+@router.message(F.text.in_({"📲 Purchase Accounts", "Purchase Accounts"}))
+async def msg_quick_purchase(msg: Message, state: FSMContext) -> None:
+    await state.clear()
+    lang = _lang(msg.from_user.id)
+    text = (
+        f"{tr(lang, 'choose_server_title')}\n\n"
+        f"{tr(lang, 's1_desc')}\n\n"
+        f"{tr(lang, 's2_desc')}\n\n"
+        f"{tr(lang, 's3_desc')}\n\n"
+        f"{tr(lang, 'pick_server')}"
+    )
+    rows = []
+    if db.get_setting("server1_enabled", True):
+        rows.append([B(tr(lang, "btn_s1"), "stk:cty:s1:0", style="success")])
+    if db.get_setting("server2_enabled", True):
+        rows.append([B(tr(lang, "btn_s2"), "s2:cty:0", style="primary")])
+    if db.get_setting("server3_enabled", True):
+        rows.append([B(tr(lang, "btn_s3"), "stk:cty:s3:0", style="danger")])
+    rows.append([B(tr(lang, "btn_back"), "home:main")])
+    await msg.answer(text, reply_markup=KB(*rows), parse_mode="HTML")
+
+
+@router.message(F.text.in_({"👛 My Wallet", "My Wallet"}))
+async def msg_quick_wallet(msg: Message, state: FSMContext) -> None:
+    await state.clear()
+    u = db.get_user(msg.from_user.id) or {}
+    lang = _lang(msg.from_user.id)
+    text = (
+        f"{tr(lang, 'wallet_title')}\n{SEP}\n"
+        f"• <b>User ID:</b> <code>{msg.from_user.id}</code>\n"
+        f"• <b>Available Balance:</b> <b>{fmt_inr(u.get('balance', 0))}</b>\n"
+        f"• <b>Total Deposited:</b> {fmt_inr(u.get('total_deposited', 0))}\n"
+        f"• <b>Total Spent:</b> {fmt_inr(u.get('total_spent', 0))}"
+    )
+    await msg.answer(
+        text,
+        reply_markup=KB([B("💳 Deposit Funds (UPI)", "dep:start", style="success")], [B(tr(lang, "btn_orders"), "home:orders:0", style="primary")]),
+        parse_mode="HTML",
+    )
+
+
+@router.message(F.text.in_({"💳 Deposit", "Deposit"}))
+async def msg_quick_deposit(msg: Message, state: FSMContext) -> None:
+    await state.clear()
+    text = (
+        f"💳 <b>Deposit Money (UPI)</b>\n{SEP}\n"
+        "<i>Choose a quick amount below or type any custom amount (₹10 – ₹50,000):</i>"
+    )
+    kb = KB(
+        [B("₹50", "dep:amt:50", style="success"), B("₹100", "dep:amt:100", style="success"), B("₹200", "dep:amt:200", style="success")],
+        [B("₹500", "dep:amt:500", style="primary"), B("₹1,000", "dep:amt:1000", style="primary"), B("₹2,000", "dep:amt:2000", style="primary")],
+        [B("✏️ Custom Amount", "dep:custom", style="primary")],
+        [B("↩️ Back", "home:main")],
+    )
+    await msg.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+@router.message(F.text.in_({"🛍 My Orders", "My Orders"}))
+async def msg_quick_orders(msg: Message, state: FSMContext) -> None:
+    await state.clear()
+    lang = _lang(msg.from_user.id)
+    rows_db, total = db.list_user_orders(msg.from_user.id, page=0, per_page=6)
+    if not rows_db:
+        return await msg.answer(
+            f"{tr(lang, 'orders_title')}\n{SEP}\n{tr(lang, 'no_orders')}",
+            reply_markup=KB([B(tr(lang, "btn_purchase"), "store:servers", style="primary")]),
+            parse_mode="HTML",
+        )
+    kb_rows = [
+        [B(f"#{o['id']} · {flag_for(o['country_code'])} {o['title'][:18]} · {fmt_inr(o['price'])}", f"home:ord:{o['id']}", style="primary")]
+        for o in rows_db
+    ]
+    kb_rows.append([B(tr(lang, "btn_back"), "home:main")])
+    await msg.answer(f"{tr(lang, 'orders_title')} ({total})", reply_markup=KB(*kb_rows), parse_mode="HTML")
+
+
+@router.message(F.text.in_({"🛒 Sales", "Sales"}))
+async def msg_quick_sales(msg: Message, state: FSMContext) -> None:
+    await state.clear()
+    lang = _lang(msg.from_user.id)
+    sm = db.get_sales_summary()
+    bot_title = str(db.get_setting("bot_title", "TG_X_STOREZBOT"))
+    text = (
+        f"{tr(lang, 'sales_title')} — {esc(bot_title)}\n{SEP}\n"
+        f"• <b>Total Delivered:</b> <b>{sm['total_orders']:,}</b> accounts\n"
+        f"• <b>Server 1 Stock:</b> {sm['s1_stock']} available\n"
+        f"• <b>Server 3 Stock:</b> {sm['s3_stock']} available"
+    )
+    await msg.answer(
+        text,
+        reply_markup=KB([B(tr(lang, "btn_purchase"), "store:servers", style="primary")], [B("🔄 Full Live Sales", "home:sales", style="success")]),
+        parse_mode="HTML",
+    )
 
 
 @router.callback_query(F.data == "home:main")

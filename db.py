@@ -64,6 +64,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "lsz_profit_pct": config.LSZ_PROFIT_PCT,
     "country_prices": {},
     "server2_balance_id": 0,
+    "reseller_enabled": True,
+    "reseller_fee": 200.0,
+    "reseller_tutorial_url": "",
 }
 
 
@@ -137,6 +140,68 @@ def init_db() -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id, id DESC);
             CREATE INDEX IF NOT EXISTS idx_orders_created ON orders(id DESC);
+
+            CREATE TABLE IF NOT EXISTS resellers (
+                owner_id INTEGER PRIMARY KEY,
+                bot_token TEXT NOT NULL DEFAULT '',
+                bot_username TEXT NOT NULL DEFAULT '',
+                bot_title TEXT NOT NULL DEFAULT '',
+                profit_pct REAL NOT NULL DEFAULT 15.0,
+                upi_id TEXT NOT NULL DEFAULT '',
+                qr_file_id TEXT NOT NULL DEFAULT '',
+                support_link TEXT NOT NULL DEFAULT '',
+                main_channel TEXT NOT NULL DEFAULT '',
+                sales_channel TEXT NOT NULL DEFAULT '',
+                proof_channel TEXT NOT NULL DEFAULT '',
+                is_active INTEGER NOT NULL DEFAULT 0,
+                activated_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS reseller_users (
+                reseller_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                name TEXT NOT NULL DEFAULT '',
+                username TEXT NOT NULL DEFAULT '',
+                balance REAL NOT NULL DEFAULT 0.0,
+                total_deposited REAL NOT NULL DEFAULT 0.0,
+                total_spent REAL NOT NULL DEFAULT 0.0,
+                joined_at TEXT NOT NULL,
+                PRIMARY KEY (reseller_id, user_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS reseller_deposits (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                reseller_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                amount REAL NOT NULL,
+                utr TEXT NOT NULL DEFAULT '',
+                screenshot_file_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL,
+                reviewed_at TEXT
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_r_deposits_utr
+                ON reseller_deposits(reseller_id, utr) WHERE utr != '';
+            CREATE INDEX IF NOT EXISTS idx_r_deposits_status ON reseller_deposits(reseller_id, status);
+
+            CREATE TABLE IF NOT EXISTS reseller_orders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                reseller_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                parent_order_id INTEGER,
+                server TEXT NOT NULL,
+                item_ref TEXT NOT NULL DEFAULT '',
+                country_code TEXT NOT NULL DEFAULT '',
+                country_name TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL,
+                wholesale_price REAL NOT NULL,
+                sell_price REAL NOT NULL,
+                credentials TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'delivered',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_r_orders_user ON reseller_orders(reseller_id, user_id, id DESC);
             """
         )
         for k, v in DEFAULT_SETTINGS.items():
@@ -681,6 +746,7 @@ def get_global_stats() -> dict[str, Any]:
         pending_deps = int(c.execute("SELECT COUNT(*) FROM deposits WHERE status = 'pending'").fetchone()[0])
         s1_avail = int(c.execute("SELECT COUNT(*) FROM stock WHERE server = 's1' AND status = 'available'").fetchone()[0])
         s3_avail = int(c.execute("SELECT COUNT(*) FROM stock WHERE server = 's3' AND status = 'available'").fetchone()[0])
+        total_resellers = int(c.execute("SELECT COUNT(*) FROM resellers").fetchone()[0])
         return {
             "total_users": total_users,
             "total_balance": round(total_bal, 2),
@@ -688,4 +754,284 @@ def get_global_stats() -> dict[str, Any]:
             "pending_deposits": pending_deps,
             "s1_stock": s1_avail,
             "s3_stock": s3_avail,
+            "total_resellers": total_resellers,
         }
+
+
+# ==================== Reseller Program & Child Bots ====================
+
+def get_reseller(owner_id: int) -> Optional[dict[str, Any]]:
+    with _LOCK:
+        row = _conn().execute("SELECT * FROM resellers WHERE owner_id = ?", (int(owner_id),)).fetchone()
+        return dict(row) if row else None
+
+
+def activate_reseller_atomic(owner_id: int, fee: float) -> tuple[Optional[dict[str, Any]], str]:
+    """Atomically charge the one-time reseller fee and unlock the child bot panel."""
+    uid = int(owner_id)
+    amt = round(max(0.0, float(fee)), 2)
+    with _LOCK:
+        c = _conn()
+        existing = c.execute("SELECT * FROM resellers WHERE owner_id = ?", (uid,)).fetchone()
+        if existing:
+            return dict(existing), "already_active"
+        if amt > 0:
+            cur_u = c.execute(
+                "UPDATE users SET balance = ROUND(balance - ?, 2), total_spent = ROUND(total_spent + ?, 2) "
+                "WHERE user_id = ? AND balance >= ?",
+                (amt, amt, uid, amt),
+            )
+            if cur_u.rowcount != 1:
+                c.rollback()
+                return None, "low_balance"
+        now = utcnow_iso()
+        c.execute(
+            "INSERT INTO resellers (owner_id, profit_pct, is_active, activated_at, updated_at) "
+            "VALUES (?, 15.0, 0, ?, ?)",
+            (uid, now, now),
+        )
+        c.commit()
+        return dict(c.execute("SELECT * FROM resellers WHERE owner_id = ?", (uid,)).fetchone()), "ok"
+
+
+def update_reseller(owner_id: int, **fields: Any) -> Optional[dict[str, Any]]:
+    allowed = {
+        "bot_token", "bot_username", "bot_title", "profit_pct", "upi_id",
+        "qr_file_id", "support_link", "main_channel", "sales_channel",
+        "proof_channel", "is_active",
+    }
+    updates = {k: v for k, v in fields.items() if k in allowed}
+    if not updates:
+        return get_reseller(owner_id)
+    updates["updated_at"] = utcnow_iso()
+    cols = ", ".join(f"{k} = ?" for k in updates.keys())
+    vals = list(updates.values()) + [int(owner_id)]
+    with _LOCK:
+        c = _conn()
+        c.execute(f"UPDATE resellers SET {cols} WHERE owner_id = ?", vals)
+        c.commit()
+        row = c.execute("SELECT * FROM resellers WHERE owner_id = ?", (int(owner_id),)).fetchone()
+        return dict(row) if row else None
+
+
+def list_resellers() -> list[dict[str, Any]]:
+    with _LOCK:
+        rows = _conn().execute("SELECT * FROM resellers ORDER BY activated_at DESC").fetchall()
+        return [dict(r) for r in rows]
+
+
+def list_running_resellers() -> list[dict[str, Any]]:
+    with _LOCK:
+        rows = _conn().execute(
+            "SELECT * FROM resellers WHERE is_active = 1 AND bot_token != ''"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_reseller_stats(reseller_id: int) -> dict[str, Any]:
+    rid = int(reseller_id)
+    with _LOCK:
+        c = _conn()
+        u_cnt = int(c.execute("SELECT COUNT(*) FROM reseller_users WHERE reseller_id = ?", (rid,)).fetchone()[0])
+        o_cnt = int(c.execute("SELECT COUNT(*) FROM reseller_orders WHERE reseller_id = ? AND status = 'delivered'", (rid,)).fetchone()[0])
+        p_deps = int(c.execute("SELECT COUNT(*) FROM reseller_deposits WHERE reseller_id = ? AND status = 'pending'", (rid,)).fetchone()[0])
+        rev = float(c.execute("SELECT COALESCE(SUM(sell_price), 0) FROM reseller_orders WHERE reseller_id = ? AND status = 'delivered'", (rid,)).fetchone()[0])
+        cost = float(c.execute("SELECT COALESCE(SUM(wholesale_price), 0) FROM reseller_orders WHERE reseller_id = ? AND status = 'delivered'", (rid,)).fetchone()[0])
+        return {
+            "users": u_cnt,
+            "orders": o_cnt,
+            "pending_deposits": p_deps,
+            "revenue": round(rev, 2),
+            "profit": round(rev - cost, 2),
+        }
+
+
+def upsert_r_user(reseller_id: int, user_id: int, name: str, username: str = "") -> dict[str, Any]:
+    rid, uid = int(reseller_id), int(user_id)
+    uname = (username or "").lstrip("@")
+    with _LOCK:
+        c = _conn()
+        row = c.execute(
+            "SELECT * FROM reseller_users WHERE reseller_id = ? AND user_id = ?", (rid, uid)
+        ).fetchone()
+        if not row:
+            c.execute(
+                "INSERT INTO reseller_users (reseller_id, user_id, name, username, balance, joined_at) "
+                "VALUES (?, ?, ?, ?, 0.0, ?)",
+                (rid, uid, (name or "User").strip(), uname, utcnow_iso()),
+            )
+            c.commit()
+            row = c.execute(
+                "SELECT * FROM reseller_users WHERE reseller_id = ? AND user_id = ?", (rid, uid)
+            ).fetchone()
+        elif row["name"] != (name or "User").strip() or row["username"] != uname:
+            c.execute(
+                "UPDATE reseller_users SET name = ?, username = ? WHERE reseller_id = ? AND user_id = ?",
+                ((name or "User").strip(), uname, rid, uid),
+            )
+            c.commit()
+            row = c.execute(
+                "SELECT * FROM reseller_users WHERE reseller_id = ? AND user_id = ?", (rid, uid)
+            ).fetchone()
+        return dict(row)
+
+
+def get_r_balance(reseller_id: int, user_id: int) -> float:
+    with _LOCK:
+        row = _conn().execute(
+            "SELECT balance FROM reseller_users WHERE reseller_id = ? AND user_id = ?",
+            (int(reseller_id), int(user_id)),
+        ).fetchone()
+        return round(float(row["balance"]) if row else 0.0, 2)
+
+
+def charge_r_wallet(reseller_id: int, user_id: int, amount: float) -> bool:
+    amt = round(float(amount), 2)
+    if amt <= 0:
+        return False
+    with _LOCK:
+        c = _conn()
+        cur = c.execute(
+            "UPDATE reseller_users SET balance = ROUND(balance - ?, 2), total_spent = ROUND(total_spent + ?, 2) "
+            "WHERE reseller_id = ? AND user_id = ? AND balance >= ?",
+            (amt, amt, int(reseller_id), int(user_id), amt),
+        )
+        c.commit()
+        return cur.rowcount == 1
+
+
+def credit_r_wallet(reseller_id: int, user_id: int, amount: float, refund: bool = False) -> bool:
+    amt = round(float(amount), 2)
+    if amt <= 0:
+        return False
+    with _LOCK:
+        c = _conn()
+        if refund:
+            cur = c.execute(
+                "UPDATE reseller_users SET balance = ROUND(balance + ?, 2), total_spent = MAX(0, ROUND(total_spent - ?, 2)) "
+                "WHERE reseller_id = ? AND user_id = ?",
+                (amt, amt, int(reseller_id), int(user_id)),
+            )
+        else:
+            cur = c.execute(
+                "UPDATE reseller_users SET balance = ROUND(balance + ?, 2) WHERE reseller_id = ? AND user_id = ?",
+                (amt, int(reseller_id), int(user_id)),
+            )
+        c.commit()
+        return cur.rowcount == 1
+
+
+def create_r_deposit(reseller_id: int, user_id: int, amount: float, utr: str = "", screenshot_file_id: str = "") -> tuple[Optional[dict[str, Any]], str]:
+    amt = round(float(amount), 2)
+    if amt <= 0:
+        return None, "bad_amount"
+    utr_clean = (utr or "").strip().upper()
+    with _LOCK:
+        c = _conn()
+        try:
+            cur = c.execute(
+                "INSERT INTO reseller_deposits (reseller_id, user_id, amount, utr, screenshot_file_id, status, created_at) "
+                "VALUES (?, ?, ?, ?, ?, 'pending', ?)",
+                (int(reseller_id), int(user_id), amt, utr_clean, screenshot_file_id or "", utcnow_iso()),
+            )
+            c.commit()
+            row = c.execute("SELECT * FROM reseller_deposits WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return dict(row), "ok"
+        except sqlite3.IntegrityError:
+            c.rollback()
+            return None, "dup_utr"
+
+
+def list_r_pending_deposits(reseller_id: int) -> list[dict[str, Any]]:
+    with _LOCK:
+        rows = _conn().execute(
+            "SELECT * FROM reseller_deposits WHERE reseller_id = ? AND status = 'pending' ORDER BY id ASC",
+            (int(reseller_id),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def review_r_deposit_atomic(reseller_id: int, deposit_id: int, approved: bool) -> Optional[dict[str, Any]]:
+    status = "approved" if approved else "rejected"
+    rid, did = int(reseller_id), int(deposit_id)
+    with _LOCK:
+        c = _conn()
+        row = c.execute(
+            "SELECT * FROM reseller_deposits WHERE id = ? AND reseller_id = ? AND status = 'pending'",
+            (did, rid),
+        ).fetchone()
+        if not row:
+            return None
+        cur = c.execute(
+            "UPDATE reseller_deposits SET status = ?, reviewed_at = ? WHERE id = ? AND reseller_id = ? AND status = 'pending'",
+            (status, utcnow_iso(), did, rid),
+        )
+        if cur.rowcount != 1:
+            c.rollback()
+            return None
+        if approved:
+            amt = round(float(row["amount"]), 2)
+            c.execute(
+                "UPDATE reseller_users SET balance = ROUND(balance + ?, 2), total_deposited = ROUND(total_deposited + ?, 2) "
+                "WHERE reseller_id = ? AND user_id = ?",
+                (amt, amt, rid, int(row["user_id"])),
+            )
+        c.commit()
+        return dict(c.execute("SELECT * FROM reseller_deposits WHERE id = ?", (did,)).fetchone())
+
+
+def create_r_order(
+    reseller_id: int,
+    user_id: int,
+    server: str,
+    item_ref: str,
+    country_code: str,
+    country_name: str,
+    title: str,
+    wholesale_price: float,
+    sell_price: float,
+    credentials: str,
+    parent_order_id: Optional[int] = None,
+) -> dict[str, Any]:
+    with _LOCK:
+        c = _conn()
+        cur = c.execute(
+            "INSERT INTO reseller_orders ("
+            "reseller_id, user_id, parent_order_id, server, item_ref, country_code, country_name, "
+            "title, wholesale_price, sell_price, credentials, status, created_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'delivered', ?)",
+            (
+                int(reseller_id),
+                int(user_id),
+                parent_order_id,
+                server,
+                str(item_ref),
+                str(country_code).upper(),
+                str(country_name),
+                str(title),
+                round(float(wholesale_price), 2),
+                round(float(sell_price), 2),
+                str(credentials),
+                utcnow_iso(),
+            ),
+        )
+        c.commit()
+        return dict(c.execute("SELECT * FROM reseller_orders WHERE id = ?", (cur.lastrowid,)).fetchone())
+
+
+def list_r_orders(reseller_id: int, user_id: int, limit: int = 8) -> list[dict[str, Any]]:
+    with _LOCK:
+        rows = _conn().execute(
+            "SELECT * FROM reseller_orders WHERE reseller_id = ? AND user_id = ? ORDER BY id DESC LIMIT ?",
+            (int(reseller_id), int(user_id), limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_r_all_user_ids(reseller_id: int) -> list[int]:
+    with _LOCK:
+        rows = _conn().execute(
+            "SELECT user_id FROM reseller_users WHERE reseller_id = ?", (int(reseller_id),)
+        ).fetchall()
+        return [int(r["user_id"]) for r in rows]
+

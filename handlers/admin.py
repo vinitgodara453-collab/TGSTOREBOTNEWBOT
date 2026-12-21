@@ -8,6 +8,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
+import child_manager
 import db
 import lzt
 from flags import country_name_for, flag_for
@@ -32,6 +33,8 @@ class AdmState(StatesGroup):
     support_url = State()
     add_fjoin = State()
     broadcast = State()
+    reseller_fee = State()
+    reseller_tut = State()
 
 
 def _is_adm(ev) -> bool:
@@ -60,17 +63,18 @@ async def render_admin_home(target: CallbackQuery | Message) -> None:
         f"• <b>Users:</b> {st['total_users']:,} | <b>Total Wallet:</b> {fmt_inr(st['total_balance'])}\n"
         f"• <b>Delivered Orders:</b> {st['total_orders']:,}\n"
         f"• <b>Pending Deposits:</b> <b>{st['pending_deposits']}</b>\n"
-        f"• <b>Stock:</b> S1: {st['s1_stock']} | S3: {st['s3_stock']}\n"
+        f"• <b>Stock:</b> S1: {st['s1_stock']} | S3: {st['s3_stock']} | <b>Resellers:</b> {st.get('total_resellers', 0)}\n"
         f"• <b>Maintenance:</b> {maint}"
     )
     kb = KB(
         [B(f"💳 Pending Deposits ({st['pending_deposits']})", "adm:deps", style="success")],
         [B("📦 S1 Stock (Main)", "adm:stk:s1:0", style="primary"), B("📦 S3 Stock (Budget)", "adm:stk:s3:0", style="primary")],
         [B("🌐 S2 Marketplace", "adm:s2", style="primary"), B("🌍 Country Prices", "adm:cty:0", style="success")],
-        [B("👥 User Balances", "adm:users:0", style="primary"), B("💳 UPI & QR", "adm:pay", style="primary")],
-        [B("🔐 Force Join", "adm:fjoin", style="primary"), B("📢 Broadcast", "adm:bc", style="primary")],
-        [B("🖼 Welcome Banner", "adm:banner"), B("🆘 Support Link", "adm:sup")],
-        [B(f"🔧 Maint: {maint}", "adm:maint", style="danger"), B("↩️ Main Menu", "home:main")],
+        [B("💼 Reseller Program", "adm:res", style="success"), B("👥 User Balances", "adm:users:0", style="primary")],
+        [B("💳 UPI & QR", "adm:pay", style="primary"), B("🔐 Force Join", "adm:fjoin", style="primary")],
+        [B("📢 Broadcast", "adm:bc", style="primary"), B("🖼 Welcome Banner", "adm:banner")],
+        [B("🆘 Support Link", "adm:sup"), B(f"🔧 Maint: {maint}", "adm:maint", style="danger")],
+        [B("↩️ Main Menu", "home:main")],
     )
     await safe_edit(target, text, kb)
 
@@ -826,3 +830,99 @@ async def msg_bc(msg: Message, state: FSMContext) -> None:
             fail += 1
         await asyncio.sleep(0.04)
     await status.edit_text(f"✅ Broadcast complete!\n• Sent: <b>{sent}</b>\n• Failed: <b>{fail}</b>", parse_mode="HTML")
+
+
+# ==================== Reseller Program Admin Controls ====================
+
+@router.callback_query(F.data == "adm:res")
+async def cb_adm_res(cq: CallbackQuery, state: FSMContext | None = None) -> None:
+    if not _is_adm(cq):
+        return
+    if state is not None:
+        await state.clear()
+    try:
+        await cq.answer()
+    except Exception:
+        pass
+    enabled = bool(db.get_setting("reseller_enabled", True))
+    fee = float(db.get_setting("reseller_fee", 200.0) or 0.0)
+    tut = str(db.get_setting("reseller_tutorial_url", "") or "")
+    all_r = db.list_resellers()
+    lines = []
+    for r in all_r[:8]:
+        dot = "🟢" if child_manager.is_running(r["owner_id"]) else "🔴"
+        uname = f"@{esc(r['bot_username'])}" if r.get("bot_username") else "no token"
+        lines.append(f"• {dot} <code>{r['owner_id']}</code> — {uname} (+{float(r.get('profit_pct') or 0):g}%)")
+    text = (
+        f"💼 <b>RESELLER PROGRAM SETTINGS</b>\n{SEP}\n"
+        f"• <b>Status:</b> {'🟢 ENABLED' if enabled else '🔴 PAUSED'}\n"
+        f"• <b>One-Time Fee:</b> <b>{fmt_inr(fee)}</b>\n"
+        f"• <b>Tutorial URL:</b> <code>{esc(tut or 'Not set')}</code>\n"
+        f"• <b>Total Resellers:</b> {len(all_r)} (Live: {child_manager.running_count()})\n\n"
+        + ("\n".join(lines) if lines else "<i>No reseller bots activated yet.</i>")
+    )
+    kb = KB(
+        [B(f"Toggle: {'ON' if enabled else 'OFF'}", "adm:res_tog", style="success" if enabled else "danger"), B("💰 Change Fee", "adm:res_fee", style="primary")],
+        [B("▶️ Set Tutorial URL", "adm:res_tut", style="primary"), B("🔄 Refresh", "adm:res")],
+        [B("⬅️ Admin Home", "adm:home")],
+    )
+    await safe_edit(cq, text, kb)
+
+
+@router.callback_query(F.data == "adm:res_tog")
+async def cb_adm_res_tog(cq: CallbackQuery) -> None:
+    if not _is_adm(cq):
+        return
+    cur = bool(db.get_setting("reseller_enabled", True))
+    db.set_setting("reseller_enabled", not cur)
+    await cq.answer(f"Reseller Program {'ON' if not cur else 'OFF'}")
+    await cb_adm_res(cq, None)
+
+
+@router.callback_query(F.data == "adm:res_fee")
+async def cb_adm_res_fee(cq: CallbackQuery, state: FSMContext) -> None:
+    if not _is_adm(cq):
+        return
+    await cq.answer()
+    await state.set_state(AdmState.reseller_fee)
+    await safe_edit(cq, "Send new One-Time Reseller Activation Fee in ₹ (example: <code>200</code>):", KB([B("❌ Cancel", "adm:res", style="danger")]))
+
+
+@router.message(StateFilter(AdmState.reseller_fee), F.text, ~F.text.startswith("/"))
+async def msg_adm_res_fee(msg: Message, state: FSMContext) -> None:
+    if not _is_adm(msg):
+        return
+    try:
+        v = round(float(msg.text.replace("₹", "").strip()), 2)
+        assert v >= 0
+    except Exception:
+        return await msg.answer("❌ Send a valid positive number.")
+    db.set_setting("reseller_fee", v)
+    await state.clear()
+    await msg.answer(f"✅ Reseller fee updated to <b>{fmt_inr(v)}</b>!", parse_mode="HTML", reply_markup=KB([B("💼 Reseller Settings", "adm:res")]))
+
+
+@router.callback_query(F.data == "adm:res_tut")
+async def cb_adm_res_tut(cq: CallbackQuery, state: FSMContext) -> None:
+    if not _is_adm(cq):
+        return
+    await cq.answer()
+    await state.set_state(AdmState.reseller_tut)
+    await safe_edit(cq, "Send tutorial video/post URL (<code>https://...</code>) or send <code>clear</code> to remove:", KB([B("❌ Cancel", "adm:res", style="danger")]))
+
+
+@router.message(StateFilter(AdmState.reseller_tut), F.text, ~F.text.startswith("/"))
+async def msg_adm_res_tut(msg: Message, state: FSMContext) -> None:
+    if not _is_adm(msg):
+        return
+    raw = msg.text.strip()
+    if raw.lower() == "clear":
+        db.set_setting("reseller_tutorial_url", "")
+        await state.clear()
+        return await msg.answer("✅ Tutorial link cleared.", reply_markup=KB([B("💼 Reseller Settings", "adm:res")]))
+    if not raw.startswith("https://"):
+        return await msg.answer("❌ URL must start with https://")
+    db.set_setting("reseller_tutorial_url", raw)
+    await state.clear()
+    await msg.answer("✅ Tutorial URL saved!", reply_markup=KB([B("💼 Reseller Settings", "adm:res")]))
+
