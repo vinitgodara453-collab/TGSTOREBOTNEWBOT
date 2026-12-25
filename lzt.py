@@ -1,4 +1,6 @@
 """Server 2 [Stable Acc] live marketplace API client (LZT / LSZ Market)."""
+from datetime import datetime, timezone
+import math
 import ssl
 import time
 from typing import Any, Optional
@@ -8,7 +10,7 @@ import certifi
 
 import config
 import db
-from flags import _CODE_TO_NAME, country_name_for, flag_for
+from flags import _A2, _CODE_TO_NAME, _norm, country_name_for, flag_for
 
 _session: Optional[aiohttp.ClientSession] = None
 _bot_id: int = 0
@@ -196,12 +198,130 @@ def _to_inr(price: float, currency: str, custom_rate: float, fx: dict[str, float
     return price * fx["usd_inr"]
 
 
+_DIAL_TO_CC: list[tuple[str, str]] = sorted(
+    [
+        ("880", "BD"), ("977", "NP"), ("971", "AE"), ("966", "SA"), ("964", "IQ"),
+        ("962", "JO"), ("965", "KW"), ("968", "OM"), ("974", "QA"), ("973", "BH"),
+        ("855", "KH"), ("852", "HK"), ("886", "TW"), ("380", "UA"), ("234", "NG"),
+        ("254", "KE"), ("212", "MA"), ("213", "DZ"), ("216", "TN"), ("998", "UZ"),
+        ("994", "AZ"), ("992", "TJ"), ("996", "KG"), ("375", "BY"), ("374", "AM"),
+        ("995", "GE"), ("91", "IN"), ("92", "PK"), ("94", "LK"), ("95", "MM"),
+        ("98", "IR"), ("90", "TR"), ("62", "ID"), ("60", "MY"), ("63", "PH"),
+        ("65", "SG"), ("66", "TH"), ("84", "VN"), ("86", "CN"), ("81", "JP"),
+        ("82", "KR"), ("61", "AU"), ("44", "GB"), ("49", "DE"), ("33", "FR"),
+        ("34", "ES"), ("39", "IT"), ("31", "NL"), ("48", "PL"), ("40", "RO"),
+        ("55", "BR"), ("54", "AR"), ("52", "MX"), ("57", "CO"), ("56", "CL"),
+        ("51", "PE"), ("27", "ZA"), ("20", "EG"), ("7", "RU"), ("1", "US"),
+    ],
+    key=lambda x: -len(x[0]),
+)
+
+
 def _extract_country_code(item: dict[str, Any]) -> str:
-    for k in ("telegram_country_code", "country_code", "item_origin_country"):
-        v = str(item.get(k) or "").strip().upper()
-        if len(v) == 2 and v.isalpha():
-            return v
+    for k in ("telegram_country_code", "country_code", "item_origin_country", "telegram_country", "country"):
+        raw = str(item.get(k) or "").strip()
+        if not raw:
+            continue
+        up = raw.upper()
+        if len(up) == 2 and up.isalpha() and up in _CODE_TO_NAME:
+            return up
+        if len(up) == 2 and up.isalpha():
+            return up
+        a2 = _A2.get(_norm(raw))
+        if a2:
+            return a2
+    # Fallback: infer from phone calling prefix if present
+    ld = item.get("loginData") if isinstance(item.get("loginData"), dict) else {}
+    phone = str(item.get("telegram_phone") or ld.get("phone") or ld.get("login") or item.get("phone") or "")
+    digits = "".join(ch for ch in phone if ch.isdigit())
+    if digits:
+        for prefix, cc in _DIAL_TO_CC:
+            if digits.startswith(prefix):
+                return cc
     return ""
+
+
+def _parse_expiry_ts(val: Any) -> Optional[float]:
+    if val is None or val == "" or val is False:
+        return None
+    if isinstance(val, (int, float)):
+        ts = float(val)
+        if ts <= 0:
+            return None
+        # Convert millisecond timestamps to seconds
+        if ts > 1e12:
+            ts /= 1000.0
+        # Only treat plausible epoch timestamps (> year 2020)
+        return ts if ts > 1577836800 else None
+    s = str(val).strip()
+    if not s:
+        return None
+    try:
+        num = float(s)
+        if num > 1e12:
+            num /= 1000.0
+        return num if num > 1577836800 else None
+    except ValueError:
+        pass
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def _extract_premium_info(item: dict[str, Any], is_prem: bool) -> dict[str, Any]:
+    """Return {'days', 'until', 'short', 'label'} describing remaining Telegram Premium duration."""
+    if not is_prem:
+        return {"days": 0, "until": "", "short": "", "label": "No Premium"}
+
+    now = time.time()
+    exp_ts: Optional[float] = None
+    for k in (
+        "telegram_premium_expires",
+        "premium_expires",
+        "telegram_premium_expiration_date",
+        "telegram_premium_expiry",
+        "premium_expiration",
+        "telegram_premium_until",
+    ):
+        exp_ts = _parse_expiry_ts(item.get(k))
+        if exp_ts:
+            break
+
+    if exp_ts:
+        diff = exp_ts - now
+        until_str = datetime.fromtimestamp(exp_ts, tz=timezone.utc).strftime("%d %b %Y")
+        if diff <= 0:
+            return {"days": 0, "until": until_str, "short": "Exp", "label": f"Expired ({until_str})"}
+        days = max(1, int(math.ceil(diff / 86400.0)))
+        if days >= 365:
+            short = f"{round(days / 365, 1):g}y"
+            label = f"{days} days left (~{round(days / 30)} mo · till {until_str})"
+        elif days >= 30:
+            short = f"{days}d"
+            label = f"{days} days left (~{round(days / 30, 1):g} mo · till {until_str})"
+        else:
+            short = f"{days}d"
+            label = f"{days} day{'s' if days != 1 else ''} left (till {until_str})"
+        return {"days": days, "until": until_str, "short": short, "label": label}
+
+    # Secondary fallback: explicit duration / months / days field
+    for k in ("telegram_premium_days", "premium_days"):
+        v = item.get(k)
+        if v is not None and str(v).strip().isdigit() and int(v) > 0:
+            d = int(v)
+            return {"days": d, "until": "", "short": f"{d}d", "label": f"{d} days left"}
+    for k in ("telegram_premium_months", "premium_months"):
+        v = item.get(k)
+        if v is not None and str(v).strip().isdigit() and int(v) > 0:
+            m = int(v)
+            d = m * 30
+            return {"days": d, "until": "", "short": f"{d}d", "label": f"~{m} month{'s' if m != 1 else ''} ({d} days)"}
+
+    return {"days": None, "until": "", "short": "Prem", "label": "Active 👑 (expiry not listed)"}
 
 
 def _calc_sell_price(inr_cost: float, pct: float, extra_inr: float, custom_price: Optional[float]) -> float:
@@ -290,6 +410,7 @@ async def premium_listings(
         title = str(it.get("title") or f"{cname} Premium TG").strip()[:50]
         spam = str(it.get("telegram_spam_block") or "")
         stars = int(it.get("telegram_stars_count") or 0)
+        pinfo = _extract_premium_info(it, prem)
         out.append(
             {
                 "item_id": iid,
@@ -301,6 +422,10 @@ async def premium_listings(
                 "inr_cost": inr_cost,
                 "my_price": sell_price,
                 "premium": prem,
+                "premium_days": pinfo["days"],
+                "premium_until": pinfo["until"],
+                "premium_short": pinfo["short"],
+                "premium_label": pinfo["label"],
                 "stars": stars,
                 "spam": spam,
             }
@@ -359,6 +484,8 @@ async def buy_item(item_id: int, expected_lzt_price: float) -> tuple[bool, Optio
             if not item:
                 item = it2
     cc = _extract_country_code(item) if item else ""
+    is_prem = _is_premium_item(item, queried_premium=True) if item else True
+    pinfo = _extract_premium_info(item, is_prem) if item else {"days": None, "until": "", "short": "Prem", "label": "Active 👑"}
     return True, {
         "item_id": int(item_id),
         "phone": phone or f"ID-{item_id}",
@@ -366,7 +493,10 @@ async def buy_item(item_id: int, expected_lzt_price: float) -> tuple[bool, Optio
         "raw": raw,
         "country_code": cc or "GL",
         "country": country_name_for(cc) if cc else "Global",
-        "premium": _is_premium_item(item) if item else True,
+        "premium": is_prem,
+        "premium_days": pinfo["days"],
+        "premium_until": pinfo["until"],
+        "premium_label": pinfo["label"],
     }, ""
 
 

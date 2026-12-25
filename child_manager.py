@@ -136,11 +136,19 @@ def _build_child_router(reseller_id: int) -> Router:
             ],
             [B("🌍 By Country", "cs:s2:0", style="primary"), B("🔄 Refresh", f"cs:s2l:{cc}:{page}:{cat}", style="success")],
         ]
+        summary_lines = []
         for it in items[:8]:
             sp = _markup_price(it["my_price"], pct)
             _CHILD_S2_CACHE[f"{reseller_id}:{cq.from_user.id}:{it['item_id']}"] = (now, it, sp)
+            prem_short = it.get("premium_short") or "Prem"
+            prem_lbl = it.get("premium_label") or "Active 👑"
             stars_b = f"⭐{it['stars']}" if it["stars"] > 0 else ""
-            rows.append([B(f"{it['flag']} 👑{stars_b} {it['title'][:18]} · {fmt_inr(sp)}", f"cs:s2v:{it['item_id']}", style="success")])
+            stars_txt = f" · ⭐{it['stars']}" if it["stars"] > 0 else ""
+            c_short = it["country_name"][:14]
+            summary_lines.append(
+                f"• {it['flag']} <b>{esc(it['country_name'])}</b> — 👑 {esc(prem_lbl)}{stars_txt} — <b>{fmt_inr(sp)}</b>"
+            )
+            rows.append([B(f"{it['flag']} {c_short} · 👑{prem_short}{stars_b} · {fmt_inr(sp)}", f"cs:s2v:{it['item_id']}", style="success")])
         nav = []
         if page > 1:
             nav.append(B("⬅️ Prev", f"cs:s2l:{cc}:{page - 1}:{cat}"))
@@ -154,7 +162,9 @@ def _build_child_router(reseller_id: int) -> Router:
             rows.append([B("↩️ Main Menu", "cs:home")])
         await safe_edit(
             cq,
-            f"{cflag} <b>{esc(cname)} — Live Premium Stock ({total:,})</b>\n{SEP}\n<i>Tap any 👑 Telegram Premium account to buy &amp; get instant Phone + OTP Login:</i>",
+            f"{cflag} <b>{esc(cname)} — Live Premium Stock ({total:,})</b>\n{SEP}\n"
+            + "\n".join(summary_lines)
+            + "\n\n<i>Tap any 👑 Telegram Premium account to view full details &amp; buy with Phone + OTP Login:</i>",
             KB(*rows),
         )
 
@@ -303,11 +313,14 @@ def _build_child_router(reseller_id: int) -> Router:
         _, it, sell_price = cached
         await cq.answer()
         bal = db.get_r_balance(reseller_id, cq.from_user.id)
+        spam_txt = esc(it["spam"]) if it.get("spam") else "Check on login"
+        prem_txt = esc(it.get("premium_label") or ("Active 👑" if it["premium"] else "No"))
         text = (
             f"👑 <b>TELEGRAM PREMIUM ACCOUNT</b>\n{SEP}\n"
             f"• <b>Item:</b> {esc(it['title'])}\n"
-            f"• <b>Country:</b> {it['flag']} {esc(it['country_name'])}\n"
-            f"• <b>Premium:</b> {'Yes 👑' if it['premium'] else 'No'} | <b>Stars:</b> {it['stars']}\n"
+            f"• <b>Country:</b> {it['flag']} <b>{esc(it['country_name'])}</b>\n"
+            f"• <b>Premium Validity:</b> 👑 <b>{prem_txt}</b>\n"
+            f"• <b>Stars:</b> ⭐ {it['stars']} | <b>Spam:</b> {spam_txt}\n"
             f"• <b>Price:</b> <b>{fmt_inr(sell_price)}</b>\n"
             f"• <b>Your Balance:</b> {fmt_inr(bal)}\n\n"
             "<i>Instant delivery with Phone Number, 2FA Password &amp; Live OTP Login Code.</i>"
@@ -349,7 +362,12 @@ def _build_child_router(reseller_id: int) -> Router:
                 KB([B("⬅️ Back to Store", "cs:s2l:ALL:1:all", style="primary")]),
             )
 
-        creds = f"Phone: {res['phone']}"
+        prem_lbl = res.get("premium_label") if res.get("premium_days") is not None else (it.get("premium_label") or "Active 👑")
+        country_name = it["country_name"] if it["country_name"] != "Global" else (res.get("country") or "Global")
+        country_code = it["country_code"] if it["country_code"] != "GL" else (res.get("country_code") or "GL")
+        cflag = flag_for(country_code) if country_code != "GL" else it["flag"]
+
+        creds = f"Country: {country_name}\nPremium: {prem_lbl}\nPhone: {res['phone']}"
         if res.get("password"):
             creds += f"\n2FA Password: {res['password']}"
         if res.get("raw") and res["raw"] not in creds:
@@ -359,9 +377,9 @@ def _build_child_router(reseller_id: int) -> Router:
             user_id=cq.from_user.id,
             server="s2",
             item_ref=f"lzt:{iid}",
-            country_code=it["country_code"],
-            country_name=it["country_name"],
-            title=it["title"],
+            country_code=country_code,
+            country_name=country_name,
+            title=f"{country_name} ({it.get('premium_short') or 'Prem'})",
             wholesale_price=wholesale,
             sell_price=sell_price,
             credentials=creds,
@@ -370,7 +388,8 @@ def _build_child_router(reseller_id: int) -> Router:
         pw_line = f"\n🔑 <b>2FA Password:</b> <code>{esc(res['password'])}</code>" if res.get("password") else ""
         text = (
             f"🎉 <b>PREMIUM ACCOUNT DELIVERED #{ro['id']}</b>\n{SEP}\n"
-            f"• <b>Country:</b> {it['flag']} {esc(it['country_name'])}\n"
+            f"• <b>Country:</b> {cflag} <b>{esc(country_name)}</b>\n"
+            f"• <b>Premium Validity:</b> 👑 <b>{esc(prem_lbl)}</b>\n"
             f"• <b>Paid:</b> <b>{fmt_inr(sell_price)}</b>\n"
             f"• <b>Remaining Balance:</b> {fmt_inr(new_bal)}\n\n"
             f"📱 <b>Phone Number:</b> <code>{esc(res['phone'])}</code>{pw_line}\n\n"

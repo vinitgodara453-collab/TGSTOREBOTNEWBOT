@@ -297,10 +297,18 @@ async def _render_s2_listings(cq: CallbackQuery, cc: str = "ALL", page: int = 1,
             B("🔄 Refresh Stock", f"s2:lst:{cc}:{page}:{cat}", style="success"),
         ],
     ]
+    summary_lines = []
     for it in items[:8]:
+        prem_short = it.get("premium_short") or "Prem"
+        prem_lbl = it.get("premium_label") or "Active 👑"
         stars_b = f"⭐{it['stars']}" if it["stars"] > 0 else ""
+        stars_txt = f" · ⭐{it['stars']}" if it["stars"] > 0 else ""
+        c_short = it["country_name"][:14]
+        summary_lines.append(
+            f"• {it['flag']} <b>{esc(it['country_name'])}</b> — 👑 {esc(prem_lbl)}{stars_txt} — <b>{fmt_inr(it['my_price'])}</b>"
+        )
         rows.append(
-            [B(f"{it['flag']} 👑{stars_b} {it['title'][:18]} · {fmt_inr(it['my_price'])}", f"s2:view:{it['item_id']}", style="success")]
+            [B(f"{it['flag']} {c_short} · 👑{prem_short}{stars_b} · {fmt_inr(it['my_price'])}", f"s2:view:{it['item_id']}", style="success")]
         )
     nav = []
     if page > 1:
@@ -316,7 +324,8 @@ async def _render_s2_listings(cq: CallbackQuery, cc: str = "ALL", page: int = 1,
     await safe_edit(
         cq,
         f"{cflag} <b>{esc(cname)} — Live Premium Stock ({total:,})</b>\n{SEP}\n"
-        "<i>All accounts below are verified <b>👑 Telegram Premium</b> from connected panel.\nTap an account to buy &amp; get instant Phone + OTP Login:</i>",
+        + "\n".join(summary_lines)
+        + "\n\n<i>Tap any account below to view full details &amp; buy with Phone + OTP Login:</i>",
         KB(*rows),
     )
 
@@ -342,13 +351,14 @@ async def cb_s2_view(cq: CallbackQuery) -> None:
     await cq.answer()
     bal = db.get_balance(cq.from_user.id)
     spam_txt = esc(it["spam"]) if it.get("spam") else "Check on login"
+    prem_txt = esc(it.get("premium_label") or ("Active 👑" if it["premium"] else "No"))
     text = (
         f"👑 <b>TELEGRAM PREMIUM ACCOUNT</b>\n{SEP}\n"
         f"• <b>Item:</b> {esc(it['title'])}\n"
-        f"• <b>Country:</b> {it['flag']} {esc(it['country_name'])}\n"
+        f"• <b>Country:</b> {it['flag']} <b>{esc(it['country_name'])}</b>\n"
+        f"• <b>Premium Validity:</b> 👑 <b>{prem_txt}</b>\n"
+        f"• <b>Stars:</b> ⭐ {it['stars']} | <b>Spam:</b> {spam_txt}\n"
         f"• <b>Listing ID:</b> <code>{it['item_id']}</code>\n"
-        f"• <b>Premium:</b> {'Yes 👑' if it['premium'] else 'No'} | <b>Stars:</b> {it['stars']}\n"
-        f"• <b>Spam Block:</b> {spam_txt}\n"
         f"• <b>Price:</b> <b>{fmt_inr(it['my_price'])}</b>\n"
         f"• <b>Your Balance:</b> {fmt_inr(bal)}\n\n"
         "<i>Instant delivery with Phone Number, 2FA Password &amp; Live OTP Login Code.</i>"
@@ -384,7 +394,12 @@ async def cb_s2_buy(cq: CallbackQuery) -> None:
             KB([B("⬅️ Back to Listings", "s2:lst:ALL:1:all", style="primary")]),
         )
 
-    creds = f"Phone: {res['phone']}"
+    prem_lbl = res.get("premium_label") if res.get("premium_days") is not None else (it.get("premium_label") or "Active 👑")
+    country_name = it["country_name"] if it["country_name"] != "Global" else (res.get("country") or "Global")
+    country_code = it["country_code"] if it["country_code"] != "GL" else (res.get("country_code") or "GL")
+    cflag = flag_for(country_code) if country_code != "GL" else it["flag"]
+
+    creds = f"Country: {country_name}\nPremium: {prem_lbl}\nPhone: {res['phone']}"
     if res.get("password"):
         creds += f"\n2FA Password: {res['password']}"
     if res.get("raw") and res["raw"] not in creds:
@@ -393,9 +408,9 @@ async def cb_s2_buy(cq: CallbackQuery) -> None:
         user_id=cq.from_user.id,
         server="s2",
         item_ref=f"lzt:{iid}",
-        country_code=it["country_code"],
-        country_name=it["country_name"],
-        title=it["title"],
+        country_code=country_code,
+        country_name=country_name,
+        title=f"{country_name} ({it.get('premium_short') or 'Prem'})",
         price=price,
         credentials=creds,
     )
@@ -403,7 +418,8 @@ async def cb_s2_buy(cq: CallbackQuery) -> None:
     pw_line = f"\n🔑 <b>2FA Password:</b> <code>{esc(res['password'])}</code>" if res.get("password") else ""
     text = (
         f"🎉 <b>PREMIUM ACCOUNT DELIVERED #{order['id']}</b>\n{SEP}\n"
-        f"• <b>Country:</b> {it['flag']} {esc(it['country_name'])}\n"
+        f"• <b>Country:</b> {cflag} <b>{esc(country_name)}</b>\n"
+        f"• <b>Premium Validity:</b> 👑 <b>{esc(prem_lbl)}</b>\n"
         f"• <b>Paid:</b> <b>{fmt_inr(price)}</b>\n"
         f"• <b>Remaining Balance:</b> {fmt_inr(new_bal)}\n\n"
         f"📱 <b>Phone Number:</b> <code>{esc(res['phone'])}</code>{pw_line}\n\n"
