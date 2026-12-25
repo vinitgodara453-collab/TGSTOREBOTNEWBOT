@@ -266,7 +266,7 @@ async def _render_s2_durations(
         cc="" if is_all else cc,
         cat=cat,
         force_premium=prem_only or cat == "premium",
-        max_pages=5,
+        max_pages=8,
         force_refresh=refresh,
     )
     cname = "All Countries" if is_all else country_name_for(cc)
@@ -330,10 +330,11 @@ async def _render_s2_durations(
     else:
         rows.append([B("↩️ Main Menu", "home:main")])
 
+    min_d, short_d, short_p = lzt.premium_filter_config()
+    rule_txt = f"&gt;{min_d} days left, or 1–{short_d} days ≤ ₹{short_p:g}"
     scope_note = (
-        f"Showing <b>{len(items)}</b> live accounts grouped into <b>{len(buckets)}</b> duration button(s)"
-        + (f" (total on panel: {total:,})" if total > len(items) else "")
-        + "."
+        f"Showing <b>{len(items)}</b> live accounts grouped into <b>{len(buckets)}</b> duration button(s).\n"
+        f"🔒 <b>Filter:</b> <i>{rule_txt}</i>"
     )
     await safe_edit(
         cq,
@@ -364,7 +365,7 @@ async def _render_s2_duration_items(
         cc="" if is_all else cc,
         cat=cat,
         force_premium=prem_only or cat == "premium",
-        max_pages=5,
+        max_pages=8,
         force_refresh=False,
     )
     if err:

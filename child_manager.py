@@ -142,8 +142,11 @@ def _build_child_router(reseller_id: int) -> Router:
             ],
         ]
         summary_lines = []
-        for it in items[:8]:
+        shown = 0
+        for it in items:
             sp = _markup_price(it["my_price"], pct)
+            if (prem_only or cat == "premium") and not lzt.passes_premium_filter(it.get("premium_days"), sp):
+                continue
             _CHILD_S2_CACHE[f"{reseller_id}:{cq.from_user.id}:{it['item_id']}"] = (now, {**it, "_back_cb": mixed_back}, sp)
             prem_short = it.get("premium_short") or "Prem"
             prem_lbl = it.get("premium_label") or "Active 👑"
@@ -154,6 +157,9 @@ def _build_child_router(reseller_id: int) -> Router:
                 f"• {it['flag']} <b>{esc(it['country_name'])}</b> — 👑 {esc(prem_lbl)}{stars_txt} — <b>{fmt_inr(sp)}</b>"
             )
             rows.append([B(f"{it['flag']} {c_short} · 👑{prem_short}{stars_b} · {fmt_inr(sp)}", f"cs:s2v:{it['item_id']}", style="success")])
+            shown += 1
+            if shown >= 8:
+                break
         nav = []
         if page > 1:
             nav.append(B("⬅️ Prev", f"cs:s2l:{cc}:{page - 1}:{cat}"))
@@ -192,7 +198,7 @@ def _build_child_router(reseller_id: int) -> Router:
             cc="" if is_all else cc,
             cat=cat,
             force_premium=prem_only or cat == "premium",
-            max_pages=5,
+            max_pages=8,
             force_refresh=refresh,
         )
         cname = "All Countries" if is_all else country_name_for(cc)
@@ -203,6 +209,9 @@ def _build_child_router(reseller_id: int) -> Router:
                 f"{cflag} <b>{esc(cname)}</b>\n{SEP}\n❌ <code>{esc(err)}</code>",
                 KB([B("🔄 Retry", f"cs:dur:{cc}:{cat}:0:r", style="success"), B("🌍 By Country", "cs:s2:0", style="primary")], [B("🏠 Main Menu", "cs:home")]),
             )
+        pct = float(cfg().get("profit_pct") or 15.0)
+        if prem_only or cat == "premium":
+            items = [it for it in (items or []) if lzt.passes_premium_filter(it.get("premium_days"), _markup_price(it["my_price"], pct))]
         if not items:
             rows_empty = [[B("🔄 Refresh", f"cs:dur:{cc}:all:0:r", style="primary"), B("🌍 By Country", "cs:s2:0", style="primary")]]
             if not is_all:
@@ -214,7 +223,6 @@ def _build_child_router(reseller_id: int) -> Router:
                 KB(*rows_empty),
             )
 
-        pct = float(cfg().get("profit_pct") or 15.0)
         buckets = lzt.group_by_duration(items)
         per = 14
         pages = max(1, math.ceil(len(buckets) / per))
@@ -247,10 +255,11 @@ def _build_child_router(reseller_id: int) -> Router:
             rows.append([B("👑 All Countries", "cs:dur:ALL:all:0"), B("🏠 Main Menu", "cs:home")])
         else:
             rows.append([B("↩️ Main Menu", "cs:home")])
+        min_d, short_d, short_p = lzt.premium_filter_config()
+        rule_txt = f"&gt;{min_d} days left, or 1–{short_d} days ≤ ₹{short_p:g}"
         scope_note = (
-            f"Showing <b>{len(items)}</b> live accounts grouped into <b>{len(buckets)}</b> duration button(s)"
-            + (f" (total on panel: {total:,})" if total > len(items) else "")
-            + "."
+            f"Showing <b>{len(items)}</b> live accounts grouped into <b>{len(buckets)}</b> duration button(s).\n"
+            f"🔒 <b>Filter:</b> <i>{rule_txt}</i>"
         )
         await safe_edit(
             cq,
@@ -279,11 +288,14 @@ def _build_child_router(reseller_id: int) -> Router:
             cc="" if is_all else cc,
             cat=cat,
             force_premium=prem_only or cat == "premium",
-            max_pages=5,
+            max_pages=8,
             force_refresh=False,
         )
         if err:
             return await safe_edit(cq, f"❌ <code>{esc(err)}</code>", KB([B("⬅️ Back to Days", f"cs:dur:{cc}:{cat}:0", style="primary")]))
+        pct = float(cfg().get("profit_pct") or 15.0)
+        if prem_only or cat == "premium":
+            items = [it for it in (items or []) if lzt.passes_premium_filter(it.get("premium_days"), _markup_price(it["my_price"], pct))]
         buckets = lzt.group_by_duration(items or [])
         bucket = next((b for b in buckets if b["key"] == dur_key), None)
         cname = "All Countries" if is_all else country_name_for(cc)
@@ -294,7 +306,6 @@ def _build_child_router(reseller_id: int) -> Router:
                 f"{cflag} <b>{esc(cname)}</b>\n{SEP}\n<i>This duration bucket is sold out or updated. Tap Refresh below:</i>",
                 KB([B("🔄 Refresh Stock", f"cs:dur:{cc}:{cat}:0:r", style="success"), B("⬅️ All Durations", f"cs:dur:{cc}:{cat}:0", style="primary")]),
             )
-        pct = float(cfg().get("profit_pct") or 15.0)
         b_items = bucket["items"]
         per = 8
         pages = max(1, math.ceil(len(b_items) / per))

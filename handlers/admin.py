@@ -294,10 +294,14 @@ async def cb_adm_s2(cq: CallbackQuery, state: FSMContext | None = None) -> None:
     pct = db.get_lsz_profit_pct()
     prem_only = bool(db.get_setting("panel_premium_only", True))
     my_only = bool(db.get_setting("panel_my_items_only", False))
+    min_d = int(db.get_setting("panel_min_premium_days", 15))
+    short_d = int(db.get_setting("panel_short_max_days", 2))
+    short_p = float(db.get_setting("panel_short_max_price_inr", 20.0))
     text = (
         f"🌐 <b>Connected Panel Settings</b>\n{SEP}\n"
         f"• <b>Store Mode:</b> {'👑 Premium Accounts Only (Panel Only)' if prem_only else 'All Servers (S1/S2/S3)'}\n"
         f"• <b>Panel Scope:</b> {'👤 My Panel Items Only' if my_only else '🌐 All Panel Premium Stock'}\n"
+        f"• <b>Validity Filter:</b> &gt;{min_d} days left, OR 1–{short_d} days ≤ ₹{short_p:g}\n"
         f"• <b>API URL:</b> <code>{esc(url)}</code>\n"
         f"• <b>Token:</b> <code>{mask_secret(tok)}</code>\n"
         f"• <b>Profit %:</b> {pct:g}%\n"

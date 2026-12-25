@@ -339,13 +339,42 @@ def _is_premium_item(item: dict[str, Any], queried_premium: bool = False) -> boo
     return queried_premium
 
 
-async def premium_listings(
+def premium_filter_config() -> tuple[int, int, float]:
+    """Return (min_days_exclusive, short_max_days, short_max_price_inr)."""
+    try:
+        min_days = max(0, int(db.get_setting("panel_min_premium_days", 15)))
+    except Exception:
+        min_days = 15
+    try:
+        short_max_days = max(0, int(db.get_setting("panel_short_max_days", 2)))
+    except Exception:
+        short_max_days = 2
+    try:
+        short_max_price = max(0.0, float(db.get_setting("panel_short_max_price_inr", 20.0)))
+    except Exception:
+        short_max_price = 20.0
+    return min_days, short_max_days, short_max_price
+
+
+def passes_premium_filter(days: Optional[int], price_inr: float) -> bool:
+    """Keep only Premium accounts with >15 days left, OR 1–2 days left priced <= ₹20."""
+    min_days, short_max_days, short_max_price = premium_filter_config()
+    if days is None or days <= 0:
+        return False
+    if days > min_days:
+        return True
+    if 1 <= days <= short_max_days and float(price_inr) <= short_max_price:
+        return True
+    return False
+
+
+async def _fetch_listings_page(
     page: int = 1,
     cc: str = "",
     cat: str = "all",
     force_premium: bool = True,
-) -> tuple[Optional[list[dict[str, Any]]], int, bool, Optional[str]]:
-    """Fetch live Telegram accounts from connected panel; strictly Premium-only when force_premium=True."""
+) -> tuple[Optional[list[dict[str, Any]]], int, int, bool, Optional[str]]:
+    """Fetch one page from connected panel and return (filtered_items, raw_count, total_items, has_next, err)."""
     _, _, custom_rate = db.get_lsz_config()
     pct = db.get_lsz_profit_pct()
     extra_inr = db.get_lsz_extra_inr()
@@ -377,13 +406,14 @@ async def premium_listings(
 
     st, d = await request("GET", endpoint, params=params, timeout=15)
     if st in (401, 403):
-        return None, 0, False, _err_msg(d, "Authentication failed")
+        return None, 0, 0, False, _err_msg(d, "Authentication failed")
     if st == 0 or not isinstance(d, dict) or d.get("errors"):
-        return None, 0, False, _err_msg(d)
+        return None, 0, 0, False, _err_msg(d)
 
     top_cur = str(d.get("currency") or "usd").lower()
     raw_items = d.get("items") or []
-    total_items = int(d.get("totalItems") or len(raw_items))
+    raw_count = len(raw_items)
+    total_items = int(d.get("totalItems") or raw_count)
     has_next = bool(d.get("hasNextPage"))
 
     out: list[dict[str, Any]] = []
@@ -405,13 +435,15 @@ async def premium_listings(
         cur = str(it.get("price_currency") or top_cur).lower()
         inr_cost = round(_to_inr(raw_price, cur, custom_rate, fx), 2)
         sell_price = _calc_sell_price(inr_cost, pct, extra_inr, custom_price)
+        pinfo = _extract_premium_info(it, prem)
+        if force_premium and not passes_premium_filter(pinfo["days"], sell_price):
+            continue
         seen.add(iid)
         cname = country_name_for(item_cc) if item_cc else "Global"
         cflag = flag_for(item_cc) if item_cc else "🌍"
         title = str(it.get("title") or f"{cname} Premium TG").strip()[:50]
         spam = str(it.get("telegram_spam_block") or "")
         stars = int(it.get("telegram_stars_count") or 0)
-        pinfo = _extract_premium_info(it, prem)
         out.append(
             {
                 "item_id": iid,
@@ -432,6 +464,24 @@ async def premium_listings(
             }
         )
     out.sort(key=lambda x: x["my_price"])
+    return out, raw_count, total_items, has_next, None
+
+
+async def premium_listings(
+    page: int = 1,
+    cc: str = "",
+    cat: str = "all",
+    force_premium: bool = True,
+) -> tuple[Optional[list[dict[str, Any]]], int, bool, Optional[str]]:
+    """Fetch live Telegram accounts from connected panel; applies strict >15d / 1-2d<=₹20 rule when force_premium=True."""
+    out, _raw_count, total_items, has_next, err = await _fetch_listings_page(
+        page=page,
+        cc=cc,
+        cat=cat,
+        force_premium=force_premium,
+    )
+    if err or out is None:
+        return None, 0, False, err
     return out, total_items, has_next, None
 
 
@@ -444,15 +494,16 @@ async def fetch_premium_pool(
     cc: str = "",
     cat: str = "all",
     force_premium: bool = True,
-    max_pages: int = 5,
+    max_pages: int = 8,
     force_refresh: bool = False,
 ) -> tuple[Optional[list[dict[str, Any]]], int, Optional[str]]:
-    """Fetch multiple pages of live Premium accounts (cached 60s) for exact duration bucketing."""
+    """Fetch multiple pages of filtered live Premium accounts (cached 60s) for exact duration bucketing."""
     cc_key = str(cc or "").upper().strip()
     if cc_key == "ALL":
         cc_key = ""
     my_only = bool(db.get_setting("panel_my_items_only", False))
-    cache_key = (cc_key, str(cat or "all"), bool(force_premium), my_only)
+    min_days, short_max_days, short_max_price = premium_filter_config()
+    cache_key = (cc_key, str(cat or "all"), bool(force_premium), my_only, min_days, short_max_days, short_max_price)
     now = time.time()
     if not force_refresh:
         cached = _POOL_CACHE.get(cache_key)
@@ -460,9 +511,8 @@ async def fetch_premium_pool(
             return list(cached[1]), cached[2], None
 
     merged: dict[int, dict[str, Any]] = {}
-    total_reported = 0
     for pg in range(1, max(1, int(max_pages)) + 1):
-        items, total, has_next, err = await premium_listings(
+        items, raw_count, _total, has_next, err = await _fetch_listings_page(
             page=pg,
             cc=cc_key,
             cat=cat,
@@ -472,20 +522,17 @@ async def fetch_premium_pool(
             if pg == 1:
                 return None, 0, err
             break
-        if total > total_reported:
-            total_reported = total
-        if not items:
+        if raw_count == 0:
             break
-        for it in items:
+        for it in (items or []):
             merged[int(it["item_id"])] = it
         if not has_next:
             break
 
     out = list(merged.values())
     out.sort(key=lambda x: x["my_price"])
-    total_final = max(total_reported, len(out))
-    _POOL_CACHE[cache_key] = (now, out, total_final)
-    return out, total_final, None
+    _POOL_CACHE[cache_key] = (now, out, len(out))
+    return out, len(out), None
 
 
 def _duration_label(days: Optional[int]) -> tuple[str, str]:
