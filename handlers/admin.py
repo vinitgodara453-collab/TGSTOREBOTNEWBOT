@@ -292,8 +292,12 @@ async def cb_adm_s2(cq: CallbackQuery, state: FSMContext | None = None) -> None:
     url, tok, _rate = db.get_lsz_config()
     extra = db.get_lsz_extra_inr()
     pct = db.get_lsz_profit_pct()
+    prem_only = bool(db.get_setting("panel_premium_only", True))
+    my_only = bool(db.get_setting("panel_my_items_only", False))
     text = (
-        f"🌐 <b>Server 2 [Stable Acc] Settings</b>\n{SEP}\n"
+        f"🌐 <b>Connected Panel Settings</b>\n{SEP}\n"
+        f"• <b>Store Mode:</b> {'👑 Premium Accounts Only (Panel Only)' if prem_only else 'All Servers (S1/S2/S3)'}\n"
+        f"• <b>Panel Scope:</b> {'👤 My Panel Items Only' if my_only else '🌐 All Panel Premium Stock'}\n"
         f"• <b>API URL:</b> <code>{esc(url)}</code>\n"
         f"• <b>Token:</b> <code>{mask_secret(tok)}</code>\n"
         f"• <b>Profit %:</b> {pct:g}%\n"
@@ -301,13 +305,35 @@ async def cb_adm_s2(cq: CallbackQuery, state: FSMContext | None = None) -> None:
         "<i>Token updates are strictly restricted to the primary Owner for security.</i>"
     )
     rows = [
+        [B(f"👑 Premium Only: {'ON ✅' if prem_only else 'OFF'}", "adm:s2_prem", style="success" if prem_only else "danger")],
+        [B(f"📦 Scope: {'My Items Only' if my_only else 'All Panel'}", "adm:s2_scope", style="primary")],
         [B("➕ Flat Markup (₹)", "adm:s2_extra", style="primary"), B("📈 Profit %", "adm:s2_pct", style="primary")],
         [B("🌍 Country Prices", "adm:cty:0", style="success"), B("🔄 Check Balance", "adm:s2_chk", style="primary")],
     ]
     if _is_owner(cq):
-        rows.insert(0, [B("🔑 Set LSZ Token (Owner)", "adm:s2_tok", style="danger"), B("🌐 Set API URL", "adm:s2_url", style="primary")])
+        rows.insert(0, [B("🔑 Set Panel Token (Owner)", "adm:s2_tok", style="danger"), B("🌐 Set API URL", "adm:s2_url", style="primary")])
     rows.append([B("⬅️ Admin Home", "adm:home")])
     await safe_edit(cq, text, KB(*rows))
+
+
+@router.callback_query(F.data == "adm:s2_prem")
+async def cb_s2_prem_toggle(cq: CallbackQuery, state: FSMContext) -> None:
+    if not _is_adm(cq):
+        return
+    cur = bool(db.get_setting("panel_premium_only", True))
+    db.set_setting("panel_premium_only", not cur)
+    await cq.answer(f"Connected Panel Premium-Only: {'ON' if not cur else 'OFF'}", show_alert=True)
+    await cb_adm_s2(cq, state)
+
+
+@router.callback_query(F.data == "adm:s2_scope")
+async def cb_s2_scope_toggle(cq: CallbackQuery, state: FSMContext) -> None:
+    if not _is_adm(cq):
+        return
+    cur = bool(db.get_setting("panel_my_items_only", False))
+    db.set_setting("panel_my_items_only", not cur)
+    await cq.answer("Scope: My Panel Items Only" if not cur else "Scope: All Panel Premium Stock", show_alert=True)
+    await cb_adm_s2(cq, state)
 
 
 @router.callback_query(F.data == "adm:s2_tok")

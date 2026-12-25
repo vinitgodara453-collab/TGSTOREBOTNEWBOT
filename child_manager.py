@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import math
+import time
 from typing import Any
 
 from aiogram import Bot, Dispatcher, F, Router
@@ -21,6 +22,7 @@ from utils import B, KB, SEP, build_upi_url, chunk, esc, fmt_dt, fmt_inr, genera
 log = logging.getLogger("child_manager")
 
 _RUNNING: dict[int, tuple[asyncio.Task, Bot]] = {}
+_CHILD_S2_CACHE: dict[str, tuple[float, dict[str, Any], float]] = {}
 
 
 class ChildDep(StatesGroup):
@@ -95,6 +97,67 @@ def _build_child_router(reseller_id: int) -> Router:
         db.upsert_r_user(reseller_id, cq.from_user.id, cq.from_user.full_name, cq.from_user.username or "")
         await render_home(cq, cq.from_user.id, cq.from_user.full_name)
 
+    async def _render_child_s2(cq: CallbackQuery, cc: str = "ALL", page: int = 1, cat: str = "all") -> None:
+        if not lzt.is_configured():
+            return await safe_edit(
+                cq,
+                f"👑 <b>Premium Store</b>\n{SEP}\n<i>Connected panel API is not configured yet. Contact store owner.</i>",
+                KB([B("↩️ Back", "cs:home")]),
+            )
+        prem_only = bool(db.get_setting("panel_premium_only", True))
+        is_all = cc.upper() == "ALL"
+        items, total, has_next, err = await lzt.premium_listings(
+            page=page,
+            cc="" if is_all else cc,
+            cat=cat,
+            force_premium=prem_only or cat == "premium",
+        )
+        cname = "All Countries" if is_all else country_name_for(cc)
+        cflag = "👑" if is_all else flag_for(cc)
+        if err:
+            return await safe_edit(
+                cq,
+                f"{cflag} <b>{esc(cname)}</b>\n{SEP}\n❌ <code>{esc(err)}</code>",
+                KB([B("🌍 By Country", "cs:s2:0", style="primary"), B("🏠 Main Menu", "cs:home")]),
+            )
+        if not items:
+            return await safe_edit(
+                cq,
+                f"{cflag} <b>{esc(cname)} — 👑 Premium Stock</b>\n{SEP}\n<i>No live Telegram Premium accounts matched right now.</i>",
+                KB([B("🔄 Refresh", f"cs:s2l:{cc}:1:all", style="primary"), B("🌍 By Country", "cs:s2:0", style="primary")], [B("↩️ Main Menu", "cs:home")]),
+            )
+        pct = float(cfg().get("profit_pct") or 15.0)
+        now = time.time()
+        rows = [
+            [
+                B("👑 All" + (" ✓" if cat in ("all", "premium") else ""), f"cs:s2l:{cc}:1:all", style="primary"),
+                B("🛡 No-Spam" + (" ✓" if cat == "nonspam" else ""), f"cs:s2l:{cc}:1:nonspam", style="primary"),
+                B("⭐ +Stars" + (" ✓" if cat == "star" else ""), f"cs:s2l:{cc}:1:star", style="primary"),
+            ],
+            [B("🌍 By Country", "cs:s2:0", style="primary"), B("🔄 Refresh", f"cs:s2l:{cc}:{page}:{cat}", style="success")],
+        ]
+        for it in items[:8]:
+            sp = _markup_price(it["my_price"], pct)
+            _CHILD_S2_CACHE[f"{reseller_id}:{cq.from_user.id}:{it['item_id']}"] = (now, it, sp)
+            stars_b = f"⭐{it['stars']}" if it["stars"] > 0 else ""
+            rows.append([B(f"{it['flag']} 👑{stars_b} {it['title'][:18]} · {fmt_inr(sp)}", f"cs:s2v:{it['item_id']}", style="success")])
+        nav = []
+        if page > 1:
+            nav.append(B("⬅️ Prev", f"cs:s2l:{cc}:{page - 1}:{cat}"))
+        nav.append(B(f"📄 Page {page}", "cs:noop"))
+        if has_next:
+            nav.append(B("Next ➡️", f"cs:s2l:{cc}:{page + 1}:{cat}"))
+        rows.append(nav)
+        if not is_all:
+            rows.append([B("👑 All Countries Premium", "cs:s2l:ALL:1:all", style="primary"), B("🏠 Main Menu", "cs:home")])
+        else:
+            rows.append([B("↩️ Main Menu", "cs:home")])
+        await safe_edit(
+            cq,
+            f"{cflag} <b>{esc(cname)} — Live Premium Stock ({total:,})</b>\n{SEP}\n<i>Tap any 👑 Telegram Premium account to buy &amp; get instant Phone + OTP Login:</i>",
+            KB(*rows),
+        )
+
     # ---------- Choose Server ----------
     @r.callback_query(F.data == "cs:servers")
     async def c_servers(cq: CallbackQuery) -> None:
@@ -102,17 +165,19 @@ def _build_child_router(reseller_id: int) -> Router:
             await cq.answer()
         except Exception:
             pass
+        if db.get_setting("panel_premium_only", True):
+            return await _render_child_s2(cq, cc="ALL", page=1, cat="all")
         text = (
             "🖥 <b>Choose a Server</b>\n\n"
             "<b>Server 1 [Main Server]</b> — <i>Curated accounts, delivered instantly.</i>\n\n"
-            "<b>Server 2 [Stable Acc]</b> — <i>Live marketplace stock.</i>\n\n"
+            "<b>Server 2 [Stable Acc]</b> — <i>Live marketplace Premium stock.</i>\n\n"
             "<b>Server 3 [Budget Acc]</b> — <i>Value lineup sorted by price.</i>"
         )
         rows = []
         if db.get_setting("server1_enabled", True):
             rows.append([B("🖥 Server 1 [Main Server]", "cs:stk:s1:0", style="success")])
         if db.get_setting("server2_enabled", True) and lzt.is_configured():
-            rows.append([B("🖥 Server 2 [Stable Acc]", "cs:s2:0", style="primary")])
+            rows.append([B("🖥 Server 2 [Stable Acc]", "cs:s2l:ALL:1:all", style="primary")])
         if db.get_setting("server3_enabled", True):
             rows.append([B("🖥 Server 3 [Budget Acc]", "cs:stk:s3:0", style="danger")])
         rows.append([B("↩️ Back", "cs:home")])
@@ -195,7 +260,7 @@ def _build_child_router(reseller_id: int) -> Router:
             KB([B("🛍 My Orders", "cs:orders", style="primary"), B("🏠 Main Menu", "cs:home")]),
         )
 
-    # ---------- S2 Live Market ----------
+    # ---------- Connected Panel Live Premium Store & Login ----------
     @r.callback_query(F.data.startswith("cs:s2:"))
     async def c_s2_cty(cq: CallbackQuery) -> None:
         page = max(0, int(cq.data.split(":", 2)[2]))
@@ -204,8 +269,9 @@ def _build_child_router(reseller_id: int) -> Router:
         per = 14
         pages = max(1, math.ceil(len(codes) / per))
         page = min(page, pages - 1)
-        btns = [B(f"{flag_for(cc)} {country_name_for(cc)[:12]}", f"cs:s2l:{cc}", style="primary") for cc in codes[page * per : (page + 1) * per]]
-        rows = chunk(btns, 2)
+        btns = [B(f"{flag_for(cc)} {country_name_for(cc)[:12]}", f"cs:s2l:{cc}:1:all", style="primary") for cc in codes[page * per : (page + 1) * per]]
+        rows = [[B("👑 All Premium Accounts (Live)", "cs:s2l:ALL:1:all", style="success")]]
+        rows.extend(chunk(btns, 2))
         nav = []
         if page > 0:
             nav.append(B("⬅️ Prev", f"cs:s2:{page - 1}"))
@@ -213,28 +279,134 @@ def _build_child_router(reseller_id: int) -> Router:
         if page + 1 < pages:
             nav.append(B("Next ➡️", f"cs:s2:{page + 1}"))
         rows.append(nav)
-        rows.append([B("↩️ Back", "cs:servers")])
-        await safe_edit(cq, f"🖥 <b>Server 2 [Stable Acc]</b>\n{SEP}\n<i>Select a country:</i>", KB(*rows))
+        rows.append([B("↩️ Back", "cs:home" if db.get_setting("panel_premium_only", True) else "cs:servers")])
+        await safe_edit(cq, f"🌍 <b>Browse Premium By Country</b>\n{SEP}\n<i>Only <b>👑 Telegram Premium</b> accounts are shown:</i>", KB(*rows))
 
     @r.callback_query(F.data.startswith("cs:s2l:"))
     async def c_s2_list(cq: CallbackQuery) -> None:
-        cc = cq.data.split(":", 2)[2]
-        await cq.answer("⏳ Fetching live stock...")
-        items, _total, _hn, err = await lzt.country_listings(cc, page=1, cat="all")
-        if err or not items:
-            return await safe_edit(cq, f"<i>{esc(err or 'No live listings found.')}</i>", KB([B("↩️ Back", "cs:s2:0")]))
-        pct = float(cfg().get("profit_pct") or 15.0)
-        lines = []
-        for it in items[:6]:
-            sp = _markup_price(it["my_price"], pct)
-            lines.append(f"• {flag_for(cc)} {esc(it['title'][:22])} — <b>{fmt_inr(sp)}</b>")
+        parts = cq.data.split(":")
+        cc = parts[2]
+        page = max(1, int(parts[3])) if len(parts) > 3 else 1
+        cat = parts[4] if len(parts) > 4 else "all"
+        try:
+            await cq.answer("⏳ Fetching live Premium stock...")
+        except Exception:
+            pass
+        await _render_child_s2(cq, cc=cc, page=page, cat=cat)
+
+    @r.callback_query(F.data.startswith("cs:s2v:"))
+    async def c_s2_view(cq: CallbackQuery) -> None:
+        iid = int(cq.data.split(":", 2)[2])
+        cached = _CHILD_S2_CACHE.get(f"{reseller_id}:{cq.from_user.id}:{iid}")
+        if not cached:
+            return await cq.answer("Listing expired — please refresh listings.", show_alert=True)
+        _, it, sell_price = cached
+        await cq.answer()
+        bal = db.get_r_balance(reseller_id, cq.from_user.id)
+        text = (
+            f"👑 <b>TELEGRAM PREMIUM ACCOUNT</b>\n{SEP}\n"
+            f"• <b>Item:</b> {esc(it['title'])}\n"
+            f"• <b>Country:</b> {it['flag']} {esc(it['country_name'])}\n"
+            f"• <b>Premium:</b> {'Yes 👑' if it['premium'] else 'No'} | <b>Stars:</b> {it['stars']}\n"
+            f"• <b>Price:</b> <b>{fmt_inr(sell_price)}</b>\n"
+            f"• <b>Your Balance:</b> {fmt_inr(bal)}\n\n"
+            "<i>Instant delivery with Phone Number, 2FA Password &amp; Live OTP Login Code.</i>"
+        )
+        kb = KB(
+            [B(f"✅ Instant Buy — {fmt_inr(sell_price)}", f"cs:s2b:{iid}", style="success")],
+            [B("💳 Deposit Funds", "cs:dep", style="primary")],
+            [B("⬅️ Back", f"cs:s2l:{it['country_code']}:1:all"), B("👑 All Premium", "cs:s2l:ALL:1:all")],
+        )
+        await safe_edit(cq, text, kb)
+
+    @r.callback_query(F.data.startswith("cs:s2b:"))
+    async def c_s2_buy(cq: CallbackQuery) -> None:
+        iid = int(cq.data.split(":", 2)[2])
+        cached = _CHILD_S2_CACHE.get(f"{reseller_id}:{cq.from_user.id}:{iid}")
+        if not cached:
+            return await cq.answer("Listing expired — please reopen it.", show_alert=True)
+        _, it, sell_price = cached
+        wholesale = round(float(it["my_price"]), 2)
+        if not db.charge_r_wallet(reseller_id, cq.from_user.id, sell_price):
+            return await cq.answer("❌ Insufficient wallet balance! Please deposit first.", show_alert=True)
+
+        charged_parent = False
+        if not db.is_admin(reseller_id):
+            if not db.charge_wallet(reseller_id, wholesale):
+                db.credit_r_wallet(reseller_id, cq.from_user.id, sell_price, refund=True)
+                return await cq.answer("⚠️ Store owner balance low — please contact Support.", show_alert=True)
+            charged_parent = True
+
+        await cq.answer("⏳ Buying Premium account...")
+        ok, res, err = await lzt.buy_item(iid, it["lzt_price"])
+        if not ok or not res:
+            db.credit_r_wallet(reseller_id, cq.from_user.id, sell_price, refund=True)
+            if charged_parent:
+                db.credit_wallet(reseller_id, wholesale, refund=True)
+            return await safe_edit(
+                cq,
+                f"❌ <b>Purchase Failed — Refunded!</b>\n{SEP}\nReason: <code>{esc(err)}</code>",
+                KB([B("⬅️ Back to Store", "cs:s2l:ALL:1:all", style="primary")]),
+            )
+
+        creds = f"Phone: {res['phone']}"
+        if res.get("password"):
+            creds += f"\n2FA Password: {res['password']}"
+        if res.get("raw") and res["raw"] not in creds:
+            creds += f"\nInfo: {res['raw']}"
+        ro = db.create_r_order(
+            reseller_id=reseller_id,
+            user_id=cq.from_user.id,
+            server="s2",
+            item_ref=f"lzt:{iid}",
+            country_code=it["country_code"],
+            country_name=it["country_name"],
+            title=it["title"],
+            wholesale_price=wholesale,
+            sell_price=sell_price,
+            credentials=creds,
+        )
+        new_bal = db.get_r_balance(reseller_id, cq.from_user.id)
+        pw_line = f"\n🔑 <b>2FA Password:</b> <code>{esc(res['password'])}</code>" if res.get("password") else ""
+        text = (
+            f"🎉 <b>PREMIUM ACCOUNT DELIVERED #{ro['id']}</b>\n{SEP}\n"
+            f"• <b>Country:</b> {it['flag']} {esc(it['country_name'])}\n"
+            f"• <b>Paid:</b> <b>{fmt_inr(sell_price)}</b>\n"
+            f"• <b>Remaining Balance:</b> {fmt_inr(new_bal)}\n\n"
+            f"📱 <b>Phone Number:</b> <code>{esc(res['phone'])}</code>{pw_line}\n\n"
+            "<b>How to Login:</b>\n"
+            "1. Enter the Phone Number above in Telegram.\n"
+            "2. Tap <b>📩 Get OTP Login Code</b> below.\n"
+            "3. Enter OTP &amp; 2FA Password to finish login ✅"
+        )
         await safe_edit(
             cq,
-            f"{flag_for(cc)} <b>{esc(country_name_for(cc))} — Server 2 Live</b>\n{SEP}\n"
-            + "\n".join(lines)
-            + "\n\n<i>Contact Support to reserve live Server 2 accounts.</i>",
-            KB([B("↩️ Back", "cs:s2:0")]),
+            text,
+            KB([B("📩 Get OTP Login Code", f"cs:otp:{iid}", style="success")], [B("🛍 My Orders", "cs:orders", style="primary"), B("🏠 Main Menu", "cs:home")]),
         )
+
+    async def _child_otp(cq: CallbackQuery, iid: int, refresh: bool = False) -> None:
+        await cq.answer("⏳ Checking Telegram OTP...")
+        status, code, pw, phone, msg = await lzt.get_login_bundle(iid)
+        kb = KB([B("🔄 Refresh OTP Code", f"cs:otp_ref:{iid}", style="success")], [B("🛍 My Orders", "cs:orders", style="primary")])
+        phone_line = f"\n📱 <b>Phone:</b> <code>{esc(phone)}</code>" if phone else ""
+        pw_line = f"\n🔑 <b>2FA Password:</b> <code>{esc(pw)}</code>" if pw else ""
+        if status == "ok":
+            body = f"📩 <b>TELEGRAM LOGIN READY</b>\n{SEP}\n🔢 <b>OTP Code:</b> <code>{esc(code)}</code>{phone_line}{pw_line}\n\n<i>Tap code to copy &amp; paste in Telegram!</i>"
+        else:
+            body = f"📩 <b>TELEGRAM LOGIN OTP</b>\n{SEP}\n{esc(msg)}{phone_line}{pw_line}\n\n<i>First enter the Phone Number in Telegram app, then tap Refresh.</i>"
+        if refresh:
+            await safe_edit(cq, body, kb)
+        else:
+            await cq.message.answer(body, parse_mode="HTML", reply_markup=kb)
+
+    @r.callback_query(F.data.startswith("cs:otp:"))
+    async def c_otp(cq: CallbackQuery) -> None:
+        await _child_otp(cq, int(cq.data.split(":", 2)[2]), refresh=False)
+
+    @r.callback_query(F.data.startswith("cs:otp_ref:"))
+    async def c_otp_ref(cq: CallbackQuery) -> None:
+        await _child_otp(cq, int(cq.data.split(":", 2)[2]), refresh=True)
 
     # ---------- Wallet / Orders / Deposit ----------
     @r.callback_query(F.data == "cs:wallet")
@@ -250,14 +422,37 @@ def _build_child_router(reseller_id: int) -> Router:
     @r.callback_query(F.data == "cs:orders")
     async def c_orders(cq: CallbackQuery) -> None:
         await cq.answer()
-        ords = db.list_r_orders(reseller_id, cq.from_user.id, limit=6)
+        ords = db.list_r_orders(reseller_id, cq.from_user.id, limit=8)
         if not ords:
             return await safe_edit(cq, f"🛍 <b>My Orders</b>\n{SEP}\n<i>No orders yet.</i>", KB([B("↩️ Back", "cs:home")]))
-        blocks = [
-            f"• <b>#{o['id']}</b> {flag_for(o['country_code'])} {esc(o['title'][:20])} — {fmt_inr(o['sell_price'])}\n<pre>{esc(o['credentials'][:120])}</pre>"
+        rows = [
+            [B(f"#{o['id']} · {flag_for(o['country_code'])} {o['title'][:18]} · {fmt_inr(o['sell_price'])}", f"cs:ord:{o['id']}", style="primary")]
             for o in ords
         ]
-        await safe_edit(cq, f"🛍 <b>My Orders</b>\n{SEP}\n" + "\n".join(blocks), KB([B("↩️ Back", "cs:home")]))
+        rows.append([B("↩️ Back", "cs:home")])
+        await safe_edit(cq, f"🛍 <b>My Orders</b>\n{SEP}\n<i>Tap an order to view login &amp; OTP details:</i>", KB(*rows))
+
+    @r.callback_query(F.data.startswith("cs:ord:"))
+    async def c_ord_detail(cq: CallbackQuery) -> None:
+        oid = int(cq.data.split(":", 2)[2])
+        o = db.get_r_order(reseller_id, oid)
+        if not o or (o["user_id"] != cq.from_user.id and not is_owner(cq.from_user.id)):
+            return await cq.answer("Order not found.", show_alert=True)
+        await cq.answer()
+        rows = []
+        if o["server"] == "s2" and str(o["item_ref"]).startswith("lzt:"):
+            iid = o["item_ref"].split(":", 1)[1]
+            rows.append([B("📩 Get OTP Login Code", f"cs:otp:{iid}", style="success")])
+        rows.append([B("⬅️ Back to Orders", "cs:orders")])
+        await safe_edit(
+            cq,
+            f"🧾 <b>ORDER #{o['id']}</b>\n{SEP}\n"
+            f"• <b>Country:</b> {flag_for(o['country_code'])} {esc(o['country_name'])}\n"
+            f"• <b>Paid:</b> <b>{fmt_inr(o['sell_price'])}</b>\n"
+            f"• <b>Date:</b> {fmt_dt(o['created_at'])}\n\n"
+            f"<b>Login Credentials:</b>\n<pre>{esc(o['credentials'])}</pre>",
+            KB(*rows),
+        )
 
     @r.callback_query(F.data == "cs:dep")
     async def c_dep(cq: CallbackQuery, state: FSMContext) -> None:

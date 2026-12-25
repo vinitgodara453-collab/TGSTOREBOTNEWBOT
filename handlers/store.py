@@ -38,6 +38,9 @@ async def cb_servers(cq: CallbackQuery) -> None:
         await cq.answer()
     except Exception:
         pass
+    if db.get_setting("panel_premium_only", True):
+        return await _render_s2_listings(cq, cc="ALL", page=1, cat="all")
+
     lang = _lang(cq.from_user.id)
     text = (
         f"{tr(lang, 'choose_server_title')}\n\n"
@@ -50,7 +53,7 @@ async def cb_servers(cq: CallbackQuery) -> None:
     if db.get_setting("server1_enabled", True):
         rows.append([B(tr(lang, "btn_s1"), "stk:cty:s1:0", style="success")])
     if db.get_setting("server2_enabled", True):
-        rows.append([B(tr(lang, "btn_s2"), "s2:cty:0", style="primary")])
+        rows.append([B(tr(lang, "btn_s2"), "s2:lst:ALL:1:all", style="primary")])
     if db.get_setting("server3_enabled", True):
         rows.append([B(tr(lang, "btn_s3"), "stk:cty:s3:0", style="danger")])
     rows.append([B(tr(lang, "btn_back"), "home:main")])
@@ -194,7 +197,7 @@ async def cb_stk_buy(cq: CallbackQuery) -> None:
     )
 
 
-# ==================== Server 2 [Stable Acc] — Live LZT/LSZ Market ====================
+# ==================== Connected Panel — Live Telegram Premium Accounts ====================
 
 @router.callback_query(F.data.startswith("s2:cty:"))
 async def cb_s2_countries(cq: CallbackQuery) -> None:
@@ -204,11 +207,12 @@ async def cb_s2_countries(cq: CallbackQuery) -> None:
     except Exception:
         pass
     if not lzt.is_configured():
+        back_cb = "home:main" if db.get_setting("panel_premium_only", True) else "store:servers"
         return await safe_edit(
             cq,
-            f"🖥 <b>Server 2 [Stable Acc]</b>\n{SEP}\n"
-            "<i>Server 2 API is not configured yet. Admin can set <code>LSZ_API_TOKEN</code> in Railway Variables or /admin → Server 2.</i>",
-            KB([B("⬅️ Choose Server", "store:servers")]),
+            f"👑 <b>Connected Panel — Premium Store</b>\n{SEP}\n"
+            "<i>Connected Panel API is not configured yet. Admin can set <code>LSZ_API_TOKEN</code> in Railway Variables or /admin → 🌐 Connected Panel.</i>",
+            KB([B("↩️ Back", back_cb)]),
         )
     codes = await lzt.get_all_country_codes()
     per = 16
@@ -222,7 +226,8 @@ async def cb_s2_countries(cq: CallbackQuery) -> None:
         cp = c_prices.get(cc)
         tag = f" {fmt_inr(cp)}" if cp else ""
         btns.append(B(f"{flag_for(cc)} {country_name_for(cc)[:12]}{tag}", f"s2:lst:{cc}:1:all", style="primary"))
-    rows = chunk(btns, 2)
+    rows = [[B("👑 All Premium Accounts (Live)", "s2:lst:ALL:1:all", style="success")]]
+    rows.extend(chunk(btns, 2))
     nav = []
     if page > 0:
         nav.append(B("⬅️ Prev", f"s2:cty:{page - 1}"))
@@ -230,10 +235,88 @@ async def cb_s2_countries(cq: CallbackQuery) -> None:
     if page + 1 < pages:
         nav.append(B("Next ➡️", f"s2:cty:{page + 1}"))
     rows.append(nav)
-    rows.append([B("⬅️ Choose Server", "store:servers")])
+    back_cb = "home:main" if db.get_setting("panel_premium_only", True) else "store:servers"
+    rows.append([B("↩️ Back", back_cb)])
     await safe_edit(
         cq,
-        f"🖥 <b>Server 2 [Stable Acc]</b> — A–Z Countries ({len(codes)})\n{SEP}\n<i>Select a country to view live listings:</i>",
+        f"🌍 <b>Browse Premium By Country</b> ({len(codes)})\n{SEP}\n<i>Only <b>👑 Telegram Premium</b> accounts from connected panel are shown:</i>",
+        KB(*rows),
+    )
+
+
+async def _render_s2_listings(cq: CallbackQuery, cc: str = "ALL", page: int = 1, cat: str = "all") -> None:
+    if not lzt.is_configured():
+        back_cb = "home:main" if db.get_setting("panel_premium_only", True) else "store:servers"
+        return await safe_edit(
+            cq,
+            f"👑 <b>Connected Panel — Premium Store</b>\n{SEP}\n"
+            "<i>Connected Panel API is not configured yet. Admin can set <code>LSZ_API_TOKEN</code> in Railway Variables or /admin → 🌐 Connected Panel.</i>",
+            KB([B("↩️ Back", back_cb)]),
+        )
+
+    prem_only = bool(db.get_setting("panel_premium_only", True))
+    is_all = cc.upper() == "ALL"
+    items, total, has_next, err = await lzt.premium_listings(
+        page=page,
+        cc="" if is_all else cc,
+        cat=cat,
+        force_premium=prem_only or cat == "premium",
+    )
+    cname = "All Countries" if is_all else country_name_for(cc)
+    cflag = "👑" if is_all else flag_for(cc)
+
+    if err:
+        return await safe_edit(
+            cq,
+            f"{cflag} <b>{esc(cname)}</b> — Connected Panel\n{SEP}\n❌ <code>{esc(err)}</code>",
+            KB([B("🌍 By Country", "s2:cty:0", style="primary"), B("🏠 Main Menu", "home:main")]),
+        )
+    if not items:
+        rows_empty = [[B("🔄 Refresh", f"s2:lst:{cc}:1:all", style="primary"), B("🌍 By Country", "s2:cty:0", style="primary")]]
+        if not is_all:
+            rows_empty.append([B("👑 All Countries Premium", "s2:lst:ALL:1:all", style="success")])
+        rows_empty.append([B("↩️ Main Menu", "home:main")])
+        return await safe_edit(
+            cq,
+            f"{cflag} <b>{esc(cname)} — 👑 Premium Stock</b>\n{SEP}\n<i>No live Telegram Premium accounts matched right now. Tap Refresh or pick another country.</i>",
+            KB(*rows_empty),
+        )
+
+    now = time.time()
+    for it in items:
+        _S2_LIST_CACHE[f"{cq.from_user.id}:{it['item_id']}"] = (now, it)
+
+    rows = [
+        [
+            B("👑 All" + (" ✓" if cat in ("all", "premium") else ""), f"s2:lst:{cc}:1:all", style="primary"),
+            B("🛡 No-Spam" + (" ✓" if cat == "nonspam" else ""), f"s2:lst:{cc}:1:nonspam", style="primary"),
+            B("⭐ +Stars" + (" ✓" if cat == "star" else ""), f"s2:lst:{cc}:1:star", style="primary"),
+        ],
+        [
+            B("🌍 By Country", "s2:cty:0", style="primary"),
+            B("🔄 Refresh Stock", f"s2:lst:{cc}:{page}:{cat}", style="success"),
+        ],
+    ]
+    for it in items[:8]:
+        stars_b = f"⭐{it['stars']}" if it["stars"] > 0 else ""
+        rows.append(
+            [B(f"{it['flag']} 👑{stars_b} {it['title'][:18]} · {fmt_inr(it['my_price'])}", f"s2:view:{it['item_id']}", style="success")]
+        )
+    nav = []
+    if page > 1:
+        nav.append(B("⬅️ Prev", f"s2:lst:{cc}:{page - 1}:{cat}"))
+    nav.append(B(f"📄 Page {page}", "noop"))
+    if has_next:
+        nav.append(B("Next ➡️", f"s2:lst:{cc}:{page + 1}:{cat}"))
+    rows.append(nav)
+    if not is_all:
+        rows.append([B("👑 All Countries Premium", "s2:lst:ALL:1:all", style="primary"), B("🏠 Main Menu", "home:main")])
+    else:
+        rows.append([B("↩️ Main Menu", "home:main")])
+    await safe_edit(
+        cq,
+        f"{cflag} <b>{esc(cname)} — Live Premium Stock ({total:,})</b>\n{SEP}\n"
+        "<i>All accounts below are verified <b>👑 Telegram Premium</b> from connected panel.\nTap an account to buy &amp; get instant Phone + OTP Login:</i>",
         KB(*rows),
     )
 
@@ -243,53 +326,10 @@ async def cb_s2_listings(cq: CallbackQuery) -> None:
     _, _, cc, page_s, cat = cq.data.split(":")
     page = max(1, int(page_s))
     try:
-        await cq.answer("⏳ Fetching live listings...")
+        await cq.answer("⏳ Fetching live Premium accounts...")
     except Exception:
         pass
-    items, total, has_next, err = await lzt.country_listings(cc, page=page, cat=cat)
-    cname = country_name_for(cc)
-    if err:
-        return await safe_edit(
-            cq,
-            f"{flag_for(cc)} <b>{esc(cname)}</b> — Server 2\n{SEP}\n❌ <code>{esc(err)}</code>",
-            KB([B("⬅️ Countries", "s2:cty:0")]),
-        )
-    if not items:
-        return await safe_edit(
-            cq,
-            f"{flag_for(cc)} <b>{esc(cname)}</b> — Server 2\n{SEP}\n<i>No matching live listings found right now.</i>",
-            KB([B("🔄 All Accounts", f"s2:lst:{cc}:1:all", style="primary")], [B("⬅️ Countries", "s2:cty:0")]),
-        )
-
-    now = time.time()
-    for it in items:
-        _S2_LIST_CACHE[f"{cq.from_user.id}:{it['item_id']}"] = (now, it)
-
-    rows = [
-        [
-            B("All" + (" ✓" if cat == "all" else ""), f"s2:lst:{cc}:1:all"),
-            B("No-Spam" + (" ✓" if cat == "nonspam" else ""), f"s2:lst:{cc}:1:nonspam"),
-            B("Premium" + (" ✓" if cat == "premium" else ""), f"s2:lst:{cc}:1:premium"),
-        ]
-    ]
-    for it in items[:8]:
-        badges = ("⭐" if it["stars"] > 0 else "") + ("👑" if it["premium"] else "")
-        rows.append(
-            [B(f"{flag_for(cc)} {badges}{it['title'][:18]} · {fmt_inr(it['my_price'])}", f"s2:view:{it['item_id']}", style="success")]
-        )
-    nav = []
-    if page > 1:
-        nav.append(B("⬅️ Prev", f"s2:lst:{cc}:{page - 1}:{cat}"))
-    nav.append(B(f"Page {page}", "noop"))
-    if has_next:
-        nav.append(B("Next ➡️", f"s2:lst:{cc}:{page + 1}:{cat}"))
-    rows.append(nav)
-    rows.append([B("⬅️ Countries", "s2:cty:0")])
-    await safe_edit(
-        cq,
-        f"{flag_for(cc)} <b>{esc(cname)}</b> — Server 2 Live ({total:,} total)\n{SEP}\n<i>Tap an account to review &amp; buy instantly:</i>",
-        KB(*rows),
-    )
+    await _render_s2_listings(cq, cc=cc, page=page, cat=cat)
 
 
 @router.callback_query(F.data.startswith("s2:view:"))
@@ -297,23 +337,26 @@ async def cb_s2_view(cq: CallbackQuery) -> None:
     iid = int(cq.data.split(":", 2)[2])
     cached = _S2_LIST_CACHE.get(f"{cq.from_user.id}:{iid}")
     if not cached:
-        return await cq.answer("Listing expired — please refresh country listings.", show_alert=True)
+        return await cq.answer("Listing expired — please refresh listings.", show_alert=True)
     it = cached[1]
     await cq.answer()
     bal = db.get_balance(cq.from_user.id)
+    spam_txt = esc(it["spam"]) if it.get("spam") else "Check on login"
     text = (
-        f"🖥 <b>Server 2 [Stable Acc]</b>\n{SEP}\n"
+        f"👑 <b>TELEGRAM PREMIUM ACCOUNT</b>\n{SEP}\n"
         f"• <b>Item:</b> {esc(it['title'])}\n"
         f"• <b>Country:</b> {it['flag']} {esc(it['country_name'])}\n"
         f"• <b>Listing ID:</b> <code>{it['item_id']}</code>\n"
         f"• <b>Premium:</b> {'Yes 👑' if it['premium'] else 'No'} | <b>Stars:</b> {it['stars']}\n"
+        f"• <b>Spam Block:</b> {spam_txt}\n"
         f"• <b>Price:</b> <b>{fmt_inr(it['my_price'])}</b>\n"
-        f"• <b>Your Balance:</b> {fmt_inr(bal)}"
+        f"• <b>Your Balance:</b> {fmt_inr(bal)}\n\n"
+        "<i>Instant delivery with Phone Number, 2FA Password &amp; Live OTP Login Code.</i>"
     )
     kb = KB(
         [B(f"✅ Instant Buy — {fmt_inr(it['my_price'])}", f"s2:buy:{iid}", style="success")],
         [B("💳 Deposit Funds", "dep:start", style="primary")],
-        [B("⬅️ Back", f"s2:lst:{it['country_code']}:1:all")],
+        [B("⬅️ Back", f"s2:lst:{it['country_code']}:1:all"), B("👑 All Premium", "s2:lst:ALL:1:all")],
     )
     await safe_edit(cq, text, kb)
 
@@ -328,7 +371,7 @@ async def cb_s2_buy(cq: CallbackQuery) -> None:
     price = round(float(it["my_price"]), 2)
     if not db.charge_wallet(cq.from_user.id, price):
         return await cq.answer(tr(_lang(cq.from_user.id), "low_bal"), show_alert=True)
-    await cq.answer("⏳ Purchasing account...")
+    await cq.answer("⏳ Buying Premium account...")
 
     ok, res, err = await lzt.buy_item(iid, it["lzt_price"])
     if not ok or not res:
@@ -338,14 +381,14 @@ async def cb_s2_buy(cq: CallbackQuery) -> None:
             f"❌ <b>Purchase Failed — Refunded!</b>\n{SEP}\n"
             f"Reason: <code>{esc(err)}</code>\n"
             f"<b>{fmt_inr(price)}</b> has been refunded to your wallet.",
-            KB([B("⬅️ Back to Listings", f"s2:lst:{it['country_code']}:1:all", style="primary")]),
+            KB([B("⬅️ Back to Listings", "s2:lst:ALL:1:all", style="primary")]),
         )
 
     creds = f"Phone: {res['phone']}"
     if res.get("password"):
         creds += f"\n2FA Password: {res['password']}"
-    if res.get("raw"):
-        creds += f"\nRaw: {res['raw']}"
+    if res.get("raw") and res["raw"] not in creds:
+        creds += f"\nInfo: {res['raw']}"
     order = db.create_order(
         user_id=cq.from_user.id,
         server="s2",
@@ -357,13 +400,17 @@ async def cb_s2_buy(cq: CallbackQuery) -> None:
         credentials=creds,
     )
     new_bal = db.get_balance(cq.from_user.id)
+    pw_line = f"\n🔑 <b>2FA Password:</b> <code>{esc(res['password'])}</code>" if res.get("password") else ""
     text = (
-        f"🎉 <b>ORDER DELIVERED #{order['id']}</b>\n{SEP}\n"
+        f"🎉 <b>PREMIUM ACCOUNT DELIVERED #{order['id']}</b>\n{SEP}\n"
         f"• <b>Country:</b> {it['flag']} {esc(it['country_name'])}\n"
         f"• <b>Paid:</b> <b>{fmt_inr(price)}</b>\n"
         f"• <b>Remaining Balance:</b> {fmt_inr(new_bal)}\n\n"
-        f"<b>Account Details:</b>\n<pre>{esc(creds)}</pre>\n"
-        "<i>Request login code in Telegram, then tap <b>Get OTP Login Code</b> below.</i>"
+        f"📱 <b>Phone Number:</b> <code>{esc(res['phone'])}</code>{pw_line}\n\n"
+        "<b>How to Login:</b>\n"
+        "1. Open Telegram app &amp; enter the Phone Number above.\n"
+        "2. Tap <b>📩 Get OTP Login Code</b> below to receive your OTP.\n"
+        "3. Enter OTP (and 2FA Password if shown) to complete login ✅"
     )
     kb = KB(
         [B("📩 Get OTP Login Code", f"s2:otp:{iid}", style="success")],
@@ -372,22 +419,50 @@ async def cb_s2_buy(cq: CallbackQuery) -> None:
     await safe_edit(cq, text, kb)
     await _notify_logs(
         cq.bot,
-        f"🛒 <b>New Order #{order['id']} (S2 LIVE)</b>\n"
+        f"🛒 <b>New Premium Order #{order['id']}</b>\n"
         f"• Buyer: <code>{cq.from_user.id}</code> ({esc(cq.from_user.full_name)})\n"
         f"• Country: {it['flag']} {esc(it['country_name'])}\n"
         f"• Amount: <b>{fmt_inr(price)}</b>",
     )
 
 
+async def _handle_otp_request(cq: CallbackQuery, iid: int, refresh: bool = False) -> None:
+    await cq.answer("⏳ Checking Telegram OTP...")
+    status, code, pw, phone, msg = await lzt.get_login_bundle(iid)
+    kb = KB(
+        [B("🔄 Refresh OTP Code", f"s2:otp_ref:{iid}", style="success")],
+        [B("🛍 My Orders", "home:orders:0", style="primary")],
+    )
+    phone_line = f"\n📱 <b>Phone:</b> <code>{esc(phone)}</code>" if phone else ""
+    pw_line = f"\n🔑 <b>2FA Password:</b> <code>{esc(pw)}</code>" if pw else ""
+
+    if status == "ok":
+        body = (
+            f"📩 <b>TELEGRAM LOGIN READY</b>\n{SEP}\n"
+            f"🔢 <b>OTP Code:</b> <code>{esc(code)}</code>"
+            f"{phone_line}{pw_line}\n\n"
+            "<i>Tap the code above to copy and paste it into Telegram!</i>"
+        )
+    else:
+        body = (
+            f"📩 <b>TELEGRAM LOGIN OTP</b>\n{SEP}\n"
+            f"{esc(msg)}{phone_line}{pw_line}\n\n"
+            "<i>First enter the Phone Number in Telegram app, then tap <b>🔄 Refresh OTP Code</b> below.</i>"
+        )
+
+    if refresh:
+        await safe_edit(cq, body, kb)
+    else:
+        await cq.message.answer(body, parse_mode="HTML", reply_markup=kb)
+
+
 @router.callback_query(F.data.startswith("s2:otp:"))
 async def cb_s2_otp(cq: CallbackQuery) -> None:
     iid = int(cq.data.split(":", 2)[2])
-    await cq.answer("Checking OTP code...")
-    status, code, pw, msg = await lzt.get_login_code(iid)
-    if status == "ok":
-        extra = f"\n🔑 <b>2FA Password:</b> <code>{esc(pw)}</code>" if pw else ""
-        return await cq.message.answer(
-            f"📩 <b>Telegram Login Code</b>\n{SEP}\n• <b>OTP:</b> <code>{esc(code)}</code>{extra}",
-            parse_mode="HTML",
-        )
-    await cq.message.answer(esc(msg), parse_mode="HTML")
+    await _handle_otp_request(cq, iid, refresh=False)
+
+
+@router.callback_query(F.data.startswith("s2:otp_ref:"))
+async def cb_s2_otp_ref(cq: CallbackQuery) -> None:
+    iid = int(cq.data.split(":", 2)[2])
+    await _handle_otp_request(cq, iid, refresh=True)

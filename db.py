@@ -64,6 +64,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "lsz_profit_pct": config.LSZ_PROFIT_PCT,
     "country_prices": {},
     "server2_balance_id": 0,
+    "panel_premium_only": True,
+    "panel_my_items_only": False,
     "reseller_enabled": True,
     "reseller_fee": 200.0,
     "reseller_tutorial_url": "",
@@ -1026,6 +1028,15 @@ def list_r_orders(reseller_id: int, user_id: int, limit: int = 8) -> list[dict[s
             (int(reseller_id), int(user_id), limit),
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+def get_r_order(reseller_id: int, order_id: int) -> Optional[dict[str, Any]]:
+    with _LOCK:
+        row = _conn().execute(
+            "SELECT * FROM reseller_orders WHERE reseller_id = ? AND id = ?",
+            (int(reseller_id), int(order_id)),
+        ).fetchone()
+        return dict(row) if row else None
 
 
 def get_r_all_user_ids(reseller_id: int) -> list[int]:

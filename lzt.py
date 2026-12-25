@@ -13,7 +13,7 @@ from flags import _CODE_TO_NAME, country_name_for, flag_for
 _session: Optional[aiohttp.ClientSession] = None
 _bot_id: int = 0
 _fx_cache: dict[str, float] = {"t": 0.0, "usd_inr": 88.0, "rub_inr": 0.95, "eur_inr": 92.0}
-_bal_id_cache: dict[str, Any] = {"t": 0.0, "id": 0}
+_bal_id_cache: dict[str, Any] = {"t": 0.0, "id": 0, "uid": 0}
 _country_cache: dict[str, Any] = {"t": 0.0, "codes": []}
 
 # Core popular countries always included even if live /params fails
@@ -136,6 +136,10 @@ async def get_balance(token: Optional[str] = None, base_url: Optional[str] = Non
     user = d.get("user") or {}
     bal = float(user.get("balance") or 0.0)
     cur = str(user.get("currency") or "USD").upper()
+    uid = int(user.get("user_id") or 0)
+    if uid and token is None:
+        _bal_id_cache["uid"] = uid
+        db.set_setting("server2_user_id", uid)
     bals = user.get("balances") or []
     if bals and isinstance(bals[0], dict) and bals[0].get("balance_id"):
         bid = int(bals[0]["balance_id"])
@@ -143,6 +147,19 @@ async def get_balance(token: Optional[str] = None, base_url: Optional[str] = Non
         if token is None:
             db.set_setting("server2_balance_id", bid)
     return True, bal, cur, ""
+
+
+async def _get_my_user_id() -> int:
+    if _bal_id_cache.get("uid"):
+        return int(_bal_id_cache["uid"])
+    saved = int(db.get_setting("server2_user_id", 0) or 0)
+    if saved:
+        _bal_id_cache["uid"] = saved
+        return saved
+    ok, _b, _c, _e = await get_balance()
+    if ok and _bal_id_cache.get("uid"):
+        return int(_bal_id_cache["uid"])
+    return 0
 
 
 async def _get_balance_id() -> int:
@@ -195,26 +212,49 @@ def _calc_sell_price(inr_cost: float, pct: float, extra_inr: float, custom_price
     return round(max(1.0, base), 2)
 
 
-async def country_listings(cc: str, page: int = 1, cat: str = "all") -> tuple[Optional[list[dict[str, Any]]], int, bool, Optional[str]]:
+def _is_premium_item(item: dict[str, Any], queried_premium: bool = False) -> bool:
+    if "telegram_premium" in item or "telegram_premium_expires" in item:
+        return bool(item.get("telegram_premium") or item.get("telegram_premium_expires"))
+    return queried_premium
+
+
+async def premium_listings(
+    page: int = 1,
+    cc: str = "",
+    cat: str = "all",
+    force_premium: bool = True,
+) -> tuple[Optional[list[dict[str, Any]]], int, bool, Optional[str]]:
+    """Fetch live Telegram accounts from connected panel; strictly Premium-only when force_premium=True."""
     _, _, custom_rate = db.get_lsz_config()
     pct = db.get_lsz_profit_pct()
     extra_inr = db.get_lsz_extra_inr()
     fx = await _fx_rates()
-    cc_upper = str(cc).upper().strip()
-    custom_price = db.get_country_price(cc_upper)
+    cc_upper = str(cc or "").upper().strip()
+    if cc_upper in ("", "ALL"):
+        cc_upper = ""
 
-    params: dict[str, Any] = {"country[]": cc_upper, "order_by": "price_to_up", "page": max(1, int(page))}
+    params: dict[str, Any] = {"order_by": "price_to_up", "page": max(1, int(page))}
+    if cc_upper:
+        params["country[]"] = cc_upper
+    if force_premium or cat == "premium":
+        params["premium"] = "yes"
     if cat == "nonspam":
         params["spam"] = "no"
-    elif cat == "premium":
-        params["premium"] = "yes"
     elif cat == "star":
         params["min_stars"] = 1
     elif cat == "old":
         params["session_age"] = 30
         params["session_age_period"] = "day"
 
-    st, d = await request("GET", "/telegram", params=params, timeout=12)
+    endpoint = "/telegram"
+    if db.get_setting("panel_my_items_only", False):
+        my_uid = await _get_my_user_id()
+        if my_uid:
+            endpoint = f"/user/{my_uid}/items"
+            params["category_id"] = 24
+            params["show"] = "active"
+
+    st, d = await request("GET", endpoint, params=params, timeout=15)
     if st in (401, 403):
         return None, 0, False, _err_msg(d, "Authentication failed")
     if st == 0 or not isinstance(d, dict) or d.get("errors"):
@@ -233,23 +273,29 @@ async def country_listings(cc: str, page: int = 1, cat: str = "all") -> tuple[Op
         iid = int(it.get("item_id") or 0)
         if not iid or iid in seen:
             continue
+        prem = _is_premium_item(it, queried_premium=bool(params.get("premium") == "yes"))
+        if force_premium and not prem:
+            continue
         raw_price = float(it.get("price") or 0.0)
         if raw_price <= 0:
             continue
+        item_cc = _extract_country_code(it) or cc_upper or ""
+        custom_price = db.get_country_price(item_cc) if item_cc else None
         cur = str(it.get("price_currency") or top_cur).lower()
         inr_cost = round(_to_inr(raw_price, cur, custom_rate, fx), 2)
         sell_price = _calc_sell_price(inr_cost, pct, extra_inr, custom_price)
         seen.add(iid)
-        title = str(it.get("title") or f"{country_name_for(cc_upper)} Telegram").strip()[:50]
+        cname = country_name_for(item_cc) if item_cc else "Global"
+        cflag = flag_for(item_cc) if item_cc else "🌍"
+        title = str(it.get("title") or f"{cname} Premium TG").strip()[:50]
         spam = str(it.get("telegram_spam_block") or "")
-        prem = bool(it.get("telegram_premium"))
         stars = int(it.get("telegram_stars_count") or 0)
         out.append(
             {
                 "item_id": iid,
-                "country_code": cc_upper,
-                "country_name": country_name_for(cc_upper),
-                "flag": flag_for(cc_upper),
+                "country_code": item_cc or "GL",
+                "country_name": cname,
+                "flag": cflag,
                 "title": title,
                 "lzt_price": raw_price,
                 "inr_cost": inr_cost,
@@ -263,13 +309,30 @@ async def country_listings(cc: str, page: int = 1, cat: str = "all") -> tuple[Op
     return out, total_items, has_next, None
 
 
+async def country_listings(cc: str, page: int = 1, cat: str = "all") -> tuple[Optional[list[dict[str, Any]]], int, bool, Optional[str]]:
+    force_prem = bool(db.get_setting("panel_premium_only", True)) or cat == "premium"
+    return await premium_listings(page=page, cc=cc, cat=cat, force_premium=force_prem)
+
+
 def _extract_login_fields(item: dict[str, Any]) -> tuple[str, str, str]:
     ld = item.get("loginData") if isinstance(item.get("loginData"), dict) else {}
-    phone = str(item.get("telegram_phone") or ld.get("phone") or ld.get("login") or item.get("phone") or "").strip()
-    if phone and not phone.startswith("+") and phone.isdigit():
-        phone = "+" + phone
-    pw = str(ld.get("password") or item.get("telegram_password_text") or item.get("password") or "").strip()
-    raw = str(ld.get("raw") or "").strip()
+    phone = str(
+        item.get("telegram_phone")
+        or ld.get("phone")
+        or ld.get("login")
+        or item.get("phone")
+        or ""
+    ).strip()
+    if phone and not phone.startswith("+") and phone.replace(" ", "").isdigit():
+        phone = "+" + phone.replace(" ", "")
+    pw = str(
+        ld.get("password")
+        or item.get("telegram_password_text")
+        or item.get("telegram_password")
+        or item.get("password")
+        or ""
+    ).strip()
+    raw = str(ld.get("raw") or ld.get("session") or item.get("telegram_auth_key") or "").strip()
     return phone, pw, raw
 
 
@@ -280,12 +343,12 @@ async def buy_item(item_id: int, expected_lzt_price: float) -> tuple[bool, Optio
         payload["balance_id"] = int(bal_id)
     st, d = await request("POST", f"/{int(item_id)}/fast-buy", json_body=payload, timeout=30)
     if st in (401, 403):
-        return False, None, _err_msg(d, "Server 2 auth error")
+        return False, None, _err_msg(d, "Connected panel auth error")
     if st >= 400 or d.get("errors"):
-        return False, None, _err_msg(d, "Purchase failed on Server 2")
+        return False, None, _err_msg(d, "Purchase failed on connected panel")
     item = d.get("item") if isinstance(d.get("item"), dict) else {}
     phone, pw, raw = _extract_login_fields(item)
-    if not phone:
+    if not phone or not pw:
         _, det = await request("GET", f"/{int(item_id)}", timeout=15)
         it2 = det.get("item") if isinstance(det.get("item"), dict) else {}
         if it2:
@@ -293,34 +356,68 @@ async def buy_item(item_id: int, expected_lzt_price: float) -> tuple[bool, Optio
             phone = phone or p2
             pw = pw or pw2
             raw = raw or raw2
+            if not item:
+                item = it2
+    cc = _extract_country_code(item) if item else ""
     return True, {
         "item_id": int(item_id),
         "phone": phone or f"ID-{item_id}",
         "password": pw,
         "raw": raw,
-        "country": country_name_for(_extract_country_code(item)) if item else "Telegram",
+        "country_code": cc or "GL",
+        "country": country_name_for(cc) if cc else "Global",
+        "premium": _is_premium_item(item) if item else True,
     }, ""
 
 
-async def get_login_code(item_id: int) -> tuple[str, str, str, str]:
+async def get_login_bundle(item_id: int) -> tuple[str, str, str, str, str]:
+    """Return (status, otp_code, 2fa_password, phone, human_message) for a purchased item."""
     st, d = await request("GET", f"/{int(item_id)}/telegram-login-code", timeout=20)
+    phone = ""
+    pw = ""
+
+    async def _fill_item_details() -> None:
+        nonlocal phone, pw
+        _, det = await request("GET", f"/{int(item_id)}", timeout=12)
+        it = det.get("item") if isinstance(det.get("item"), dict) else {}
+        if it:
+            p2, pw2, _ = _extract_login_fields(it)
+            phone = phone or p2
+            pw = pw or pw2
+
+    if isinstance(d, dict):
+        p_d, pw_d, _ = _extract_login_fields(d)
+        phone = phone or p_d
+        pw = pw or pw_d or str(d.get("password") or "").strip()
+
     if st == 404:
-        return "wait", "", "", "⏳ No login code received yet."
+        await _fill_item_details()
+        return "wait", "", pw, phone, "⏳ No login code received yet. Request OTP in Telegram first, then tap Refresh!"
     if st in (401, 403):
-        return "fail", "", "", _err_msg(d, "Auth error")
-    if d.get("errors"):
+        return "fail", "", "", "", _err_msg(d, "Auth error")
+    if isinstance(d, dict) and d.get("errors"):
         msg = _err_msg(d)
-        if any(k in msg.lower() for k in ("not found", "no code")):
-            return "wait", "", "", "⏳ No login code received yet."
-        return "fail", "", "", msg
+        if any(k in msg.lower() for k in ("not found", "no code", "wait")):
+            await _fill_item_details()
+            return "wait", "", pw, phone, "⏳ Waiting for OTP code on Telegram..."
+        return "fail", "", pw, phone, msg
+
     code = ""
-    codes = d.get("codes")
+    codes = d.get("codes") if isinstance(d, dict) else None
     if isinstance(codes, list) and codes:
         first = codes[0]
         code = str(first.get("code") if isinstance(first, dict) else first).strip()
-    if not code:
+    if not code and isinstance(d, dict):
         code = str(d.get("code") or d.get("login_code") or "").strip()
-    pw = str(d.get("password") or "").strip()
+
+    if not phone or not pw:
+        await _fill_item_details()
+
     if not code:
-        return "wait", "", pw, "⏳ Waiting for OTP code on Telegram..."
-    return "ok", code, pw, "✅ Login code received!"
+        return "wait", "", pw, phone, "⏳ Waiting for OTP code on Telegram..."
+    return "ok", code, pw, phone, "✅ Login code received!"
+
+
+async def get_login_code(item_id: int) -> tuple[str, str, str, str]:
+    status, code, pw, _phone, msg = await get_login_bundle(item_id)
+    return status, code, pw, msg

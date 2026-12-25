@@ -199,15 +199,25 @@ async def cb_order_detail(cq: CallbackQuery) -> None:
     if not o or (o["user_id"] != cq.from_user.id and not db.is_admin(cq.from_user.id)):
         return await cq.answer("Order not found.", show_alert=True)
     await cq.answer()
-    srv_name = {"s1": "Server 1 [Main Server]", "s2": "Server 2 [Stable Acc]", "s3": "Server 3 [Budget Acc]"}.get(o["server"], o["server"])
+    srv_name = {"s1": "Server 1 [Main Server]", "s2": "Connected Panel [Premium]", "s3": "Server 3 [Budget Acc]"}.get(o["server"], o["server"])
+    creds_lines = [ln.strip() for ln in str(o["credentials"] or "").splitlines() if ln.strip()]
+    parsed_creds = []
+    for ln in creds_lines:
+        if ":" in ln:
+            k, v = ln.split(":", 1)
+            parsed_creds.append(f"• <b>{esc(k.strip())}:</b> <code>{esc(v.strip())}</code>")
+        else:
+            parsed_creds.append(f"<code>{esc(ln)}</code>")
+    creds_block = "\n".join(parsed_creds) if parsed_creds else f"<pre>{esc(o['credentials'])}</pre>"
+
     text = (
         f"🧾 <b>ORDER #{o['id']}</b>\n{SEP}\n"
-        f"• <b>Server:</b> {srv_name}\n"
+        f"• <b>Source:</b> {srv_name}\n"
         f"• <b>Country:</b> {flag_for(o['country_code'])} {esc(o['country_name'])}\n"
         f"• <b>Price:</b> <b>{fmt_inr(o['price'])}</b>\n"
         f"• <b>Status:</b> {esc(o['status'].title())}\n"
         f"• <b>Date:</b> {fmt_dt(o['created_at'])}\n\n"
-        f"<b>Account Details:</b>\n<pre>{esc(o['credentials'])}</pre>"
+        f"<b>Login Credentials (tap to copy):</b>\n{creds_block}"
     )
     rows = []
     if o["server"] == "s2" and str(o["item_ref"]).startswith("lzt:"):
@@ -225,19 +235,27 @@ async def cb_sales(cq: CallbackQuery) -> None:
     lang = _lang(cq.from_user.id)
     sm = db.get_sales_summary()
     bot_title = str(db.get_setting("bot_title", "TG_X_STOREZBOT"))
+    prem_only = bool(db.get_setting("panel_premium_only", True))
     top_lines = [
         f"  {i}. {flag_for(c['country_code'])} {esc(c['country_name'])} — <b>{c['cnt']} sold</b>"
         for i, c in enumerate(sm["top_countries"], start=1)
     ]
     rec_lines = [
-        f"• #{r['id']} · {r['server'].upper()} · {flag_for(r['country_code'])} {esc(r['country_name'])} · <b>{fmt_inr(r['price'])}</b>"
+        f"• #{r['id']} · 👑 · {flag_for(r['country_code'])} {esc(r['country_name'])} · <b>{fmt_inr(r['price'])}</b>"
         for r in sm["recent"]
     ]
+    stock_block = (
+        "• <b>Store Mode:</b> 👑 Connected Panel (Premium Only Live)\n\n"
+        if prem_only
+        else (
+            f"• <b>Server 1 Stock:</b> {sm['s1_stock']} available\n"
+            f"• <b>Server 3 Stock:</b> {sm['s3_stock']} available\n\n"
+        )
+    )
     text = (
         f"{tr(lang, 'sales_title')} — {esc(bot_title)}\n{SEP}\n"
         f"• <b>Total Delivered:</b> <b>{sm['total_orders']:,}</b> accounts\n"
-        f"• <b>Server 1 Stock:</b> {sm['s1_stock']} available\n"
-        f"• <b>Server 3 Stock:</b> {sm['s3_stock']} available\n\n"
+        f"{stock_block}"
         f"<b>Top Countries:</b>\n" + ("\n".join(top_lines) if top_lines else "  <i>No completed orders yet.</i>") + "\n\n"
         f"<b>Recent Completed Orders:</b>\n" + ("\n".join(rec_lines) if rec_lines else "  <i>Sales will appear here in real time.</i>")
     )
