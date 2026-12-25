@@ -128,18 +128,23 @@ def _build_child_router(reseller_id: int) -> Router:
             )
         pct = float(cfg().get("profit_pct") or 15.0)
         now = time.time()
+        mixed_back = f"cs:s2l:{cc}:{page}:{cat}"
         rows = [
             [
                 B("👑 All" + (" ✓" if cat in ("all", "premium") else ""), f"cs:s2l:{cc}:1:all", style="primary"),
                 B("🛡 No-Spam" + (" ✓" if cat == "nonspam" else ""), f"cs:s2l:{cc}:1:nonspam", style="primary"),
                 B("⭐ +Stars" + (" ✓" if cat == "star" else ""), f"cs:s2l:{cc}:1:star", style="primary"),
             ],
-            [B("🌍 By Country", "cs:s2:0", style="primary"), B("🔄 Refresh", f"cs:s2l:{cc}:{page}:{cat}", style="success")],
+            [
+                B("👑 By Days", f"cs:dur:{cc}:{cat}:0", style="success"),
+                B("🌍 By Country", "cs:s2:0", style="primary"),
+                B("🔄 Refresh", f"cs:s2l:{cc}:{page}:{cat}", style="primary"),
+            ],
         ]
         summary_lines = []
         for it in items[:8]:
             sp = _markup_price(it["my_price"], pct)
-            _CHILD_S2_CACHE[f"{reseller_id}:{cq.from_user.id}:{it['item_id']}"] = (now, it, sp)
+            _CHILD_S2_CACHE[f"{reseller_id}:{cq.from_user.id}:{it['item_id']}"] = (now, {**it, "_back_cb": mixed_back}, sp)
             prem_short = it.get("premium_short") or "Prem"
             prem_lbl = it.get("premium_label") or "Active 👑"
             stars_b = f"⭐{it['stars']}" if it["stars"] > 0 else ""
@@ -168,6 +173,167 @@ def _build_child_router(reseller_id: int) -> Router:
             KB(*rows),
         )
 
+    async def _render_child_s2_durations(
+        cq: CallbackQuery,
+        cc: str = "ALL",
+        cat: str = "all",
+        page: int = 0,
+        refresh: bool = False,
+    ) -> None:
+        if not lzt.is_configured():
+            return await safe_edit(
+                cq,
+                f"👑 <b>Premium Store</b>\n{SEP}\n<i>Connected panel API is not configured yet. Contact store owner.</i>",
+                KB([B("↩️ Back", "cs:home")]),
+            )
+        prem_only = bool(db.get_setting("panel_premium_only", True))
+        is_all = cc.upper() == "ALL"
+        items, total, err = await lzt.fetch_premium_pool(
+            cc="" if is_all else cc,
+            cat=cat,
+            force_premium=prem_only or cat == "premium",
+            max_pages=5,
+            force_refresh=refresh,
+        )
+        cname = "All Countries" if is_all else country_name_for(cc)
+        cflag = "👑" if is_all else flag_for(cc)
+        if err:
+            return await safe_edit(
+                cq,
+                f"{cflag} <b>{esc(cname)}</b>\n{SEP}\n❌ <code>{esc(err)}</code>",
+                KB([B("🔄 Retry", f"cs:dur:{cc}:{cat}:0:r", style="success"), B("🌍 By Country", "cs:s2:0", style="primary")], [B("🏠 Main Menu", "cs:home")]),
+            )
+        if not items:
+            rows_empty = [[B("🔄 Refresh", f"cs:dur:{cc}:all:0:r", style="primary"), B("🌍 By Country", "cs:s2:0", style="primary")]]
+            if not is_all:
+                rows_empty.append([B("👑 All Countries Premium", "cs:dur:ALL:all:0", style="success")])
+            rows_empty.append([B("↩️ Main Menu", "cs:home")])
+            return await safe_edit(
+                cq,
+                f"{cflag} <b>{esc(cname)} — 👑 Premium By Days</b>\n{SEP}\n<i>No live Telegram Premium accounts matched right now.</i>",
+                KB(*rows_empty),
+            )
+
+        pct = float(cfg().get("profit_pct") or 15.0)
+        buckets = lzt.group_by_duration(items)
+        per = 14
+        pages = max(1, math.ceil(len(buckets) / per))
+        page = max(0, min(page, pages - 1))
+        slice_b = buckets[page * per : (page + 1) * per]
+
+        rows = [
+            [
+                B("👑 All" + (" ✓" if cat in ("all", "premium") else ""), f"cs:dur:{cc}:all:0", style="primary"),
+                B("🛡 No-Spam" + (" ✓" if cat == "nonspam" else ""), f"cs:dur:{cc}:nonspam:0", style="primary"),
+                B("⭐ +Stars" + (" ✓" if cat == "star" else ""), f"cs:dur:{cc}:star:0", style="primary"),
+            ],
+            [B("🌍 By Country", "cs:s2:0", style="primary"), B("🔄 Refresh", f"cs:dur:{cc}:{cat}:{page}:r", style="success")],
+        ]
+        dur_btns = [
+            B(f"👑 {b['label']} ({b['count']}) · {fmt_inr(_markup_price(b['min_price'], pct))}", f"cs:dl:{cc}:{cat}:{b['key']}:0", style="success")
+            for b in slice_b
+        ]
+        rows.extend(chunk(dur_btns, 2))
+        if pages > 1:
+            nav = []
+            if page > 0:
+                nav.append(B("⬅️ Prev", f"cs:dur:{cc}:{cat}:{page - 1}"))
+            nav.append(B(f"📄 {page + 1}/{pages}", "cs:noop"))
+            if page + 1 < pages:
+                nav.append(B("Next ➡️", f"cs:dur:{cc}:{cat}:{page + 1}"))
+            rows.append(nav)
+        rows.append([B(f"📋 View All Mixed ({len(items)})", f"cs:s2l:{cc}:1:{cat}", style="primary")])
+        if not is_all:
+            rows.append([B("👑 All Countries", "cs:dur:ALL:all:0"), B("🏠 Main Menu", "cs:home")])
+        else:
+            rows.append([B("↩️ Main Menu", "cs:home")])
+        scope_note = (
+            f"Showing <b>{len(items)}</b> live accounts grouped into <b>{len(buckets)}</b> duration button(s)"
+            + (f" (total on panel: {total:,})" if total > len(items) else "")
+            + "."
+        )
+        await safe_edit(
+            cq,
+            f"{cflag} <b>{esc(cname)} — 👑 Premium By Validity</b>\n{SEP}\n"
+            f"{scope_note}\n\n"
+            "<i>Pick a duration button below — every account inside has that exact remaining Premium validity:</i>",
+            KB(*rows),
+        )
+
+    async def _render_child_s2_duration_items(
+        cq: CallbackQuery,
+        cc: str,
+        cat: str,
+        dur_key: str,
+        page: int = 0,
+    ) -> None:
+        if not lzt.is_configured():
+            return await safe_edit(
+                cq,
+                f"👑 <b>Premium Store</b>\n{SEP}\n<i>Connected panel API is not configured yet.</i>",
+                KB([B("↩️ Main Menu", "cs:home")]),
+            )
+        prem_only = bool(db.get_setting("panel_premium_only", True))
+        is_all = cc.upper() == "ALL"
+        items, _total, err = await lzt.fetch_premium_pool(
+            cc="" if is_all else cc,
+            cat=cat,
+            force_premium=prem_only or cat == "premium",
+            max_pages=5,
+            force_refresh=False,
+        )
+        if err:
+            return await safe_edit(cq, f"❌ <code>{esc(err)}</code>", KB([B("⬅️ Back to Days", f"cs:dur:{cc}:{cat}:0", style="primary")]))
+        buckets = lzt.group_by_duration(items or [])
+        bucket = next((b for b in buckets if b["key"] == dur_key), None)
+        cname = "All Countries" if is_all else country_name_for(cc)
+        cflag = "👑" if is_all else flag_for(cc)
+        if not bucket or not bucket["items"]:
+            return await safe_edit(
+                cq,
+                f"{cflag} <b>{esc(cname)}</b>\n{SEP}\n<i>This duration bucket is sold out or updated. Tap Refresh below:</i>",
+                KB([B("🔄 Refresh Stock", f"cs:dur:{cc}:{cat}:0:r", style="success"), B("⬅️ All Durations", f"cs:dur:{cc}:{cat}:0", style="primary")]),
+            )
+        pct = float(cfg().get("profit_pct") or 15.0)
+        b_items = bucket["items"]
+        per = 8
+        pages = max(1, math.ceil(len(b_items) / per))
+        page = max(0, min(page, pages - 1))
+        slice_items = b_items[page * per : (page + 1) * per]
+        back_cb = f"cs:dl:{cc}:{cat}:{dur_key}:{page}"
+        now = time.time()
+        summary_lines = []
+        rows = []
+        for it in slice_items:
+            sp = _markup_price(it["my_price"], pct)
+            _CHILD_S2_CACHE[f"{reseller_id}:{cq.from_user.id}:{it['item_id']}"] = (now, {**it, "_back_cb": back_cb}, sp)
+            prem_short = it.get("premium_short") or "Prem"
+            prem_lbl = it.get("premium_label") or "Active 👑"
+            stars_b = f"⭐{it['stars']}" if it["stars"] > 0 else ""
+            stars_txt = f" · ⭐{it['stars']}" if it["stars"] > 0 else ""
+            c_short = it["country_name"][:14]
+            summary_lines.append(
+                f"• {it['flag']} <b>{esc(it['country_name'])}</b> — 👑 {esc(prem_lbl)}{stars_txt} — <b>{fmt_inr(sp)}</b>"
+            )
+            rows.append([B(f"{it['flag']} {c_short} · 👑{prem_short}{stars_b} · {fmt_inr(sp)}", f"cs:s2v:{it['item_id']}", style="success")])
+        if pages > 1:
+            nav = []
+            if page > 0:
+                nav.append(B("⬅️ Prev", f"cs:dl:{cc}:{cat}:{dur_key}:{page - 1}"))
+            nav.append(B(f"📄 {page + 1}/{pages}", "cs:noop"))
+            if page + 1 < pages:
+                nav.append(B("Next ➡️", f"cs:dl:{cc}:{cat}:{dur_key}:{page + 1}"))
+            rows.append(nav)
+        rows.append([B("⬅️ All Durations", f"cs:dur:{cc}:{cat}:0", style="primary"), B("🔄 Refresh", f"cs:dur:{cc}:{cat}:0:r", style="success")])
+        rows.append([B("🌍 By Country", "cs:s2:0"), B("🏠 Main Menu", "cs:home")])
+        await safe_edit(
+            cq,
+            f"👑 <b>{esc(bucket['label'])} — {cflag} {esc(cname)} ({bucket['count']} acc)</b>\n{SEP}\n"
+            + "\n".join(summary_lines)
+            + "\n\n<i>Tap any account below to view details &amp; buy with Phone + OTP Login:</i>",
+            KB(*rows),
+        )
+
     # ---------- Choose Server ----------
     @r.callback_query(F.data == "cs:servers")
     async def c_servers(cq: CallbackQuery) -> None:
@@ -176,7 +342,7 @@ def _build_child_router(reseller_id: int) -> Router:
         except Exception:
             pass
         if db.get_setting("panel_premium_only", True):
-            return await _render_child_s2(cq, cc="ALL", page=1, cat="all")
+            return await _render_child_s2_durations(cq, cc="ALL", cat="all", page=0)
         text = (
             "🖥 <b>Choose a Server</b>\n\n"
             "<b>Server 1 [Main Server]</b> — <i>Curated accounts, delivered instantly.</i>\n\n"
@@ -279,8 +445,8 @@ def _build_child_router(reseller_id: int) -> Router:
         per = 14
         pages = max(1, math.ceil(len(codes) / per))
         page = min(page, pages - 1)
-        btns = [B(f"{flag_for(cc)} {country_name_for(cc)[:12]}", f"cs:s2l:{cc}:1:all", style="primary") for cc in codes[page * per : (page + 1) * per]]
-        rows = [[B("👑 All Premium Accounts (Live)", "cs:s2l:ALL:1:all", style="success")]]
+        btns = [B(f"{flag_for(cc)} {country_name_for(cc)[:12]}", f"cs:dur:{cc}:all:0", style="primary") for cc in codes[page * per : (page + 1) * per]]
+        rows = [[B("👑 All Premium (By Days)", "cs:dur:ALL:all:0", style="success")]]
         rows.extend(chunk(btns, 2))
         nav = []
         if page > 0:
@@ -289,8 +455,34 @@ def _build_child_router(reseller_id: int) -> Router:
         if page + 1 < pages:
             nav.append(B("Next ➡️", f"cs:s2:{page + 1}"))
         rows.append(nav)
-        rows.append([B("↩️ Back", "cs:home" if db.get_setting("panel_premium_only", True) else "cs:servers")])
-        await safe_edit(cq, f"🌍 <b>Browse Premium By Country</b>\n{SEP}\n<i>Only <b>👑 Telegram Premium</b> accounts are shown:</i>", KB(*rows))
+        rows.append([B("↩️ Back", "cs:dur:ALL:all:0" if db.get_setting("panel_premium_only", True) else "cs:servers")])
+        await safe_edit(cq, f"🌍 <b>Browse Premium By Country</b>\n{SEP}\n<i>Pick a country to see <b>👑 Telegram Premium</b> accounts grouped by remaining days:</i>", KB(*rows))
+
+    @r.callback_query(F.data.startswith("cs:dur:"))
+    async def c_s2_durations(cq: CallbackQuery) -> None:
+        parts = cq.data.split(":")
+        cc = parts[2] if len(parts) > 2 else "ALL"
+        cat = parts[3] if len(parts) > 3 else "all"
+        page = max(0, int(parts[4])) if len(parts) > 4 and parts[4].isdigit() else 0
+        refresh = len(parts) > 5 and parts[5] == "r"
+        try:
+            await cq.answer("⏳ Refreshing Premium stock..." if refresh else "⏳ Loading Premium durations...")
+        except Exception:
+            pass
+        await _render_child_s2_durations(cq, cc=cc, cat=cat, page=page, refresh=refresh)
+
+    @r.callback_query(F.data.startswith("cs:dl:"))
+    async def c_s2_dur_list(cq: CallbackQuery) -> None:
+        parts = cq.data.split(":")
+        cc = parts[2] if len(parts) > 2 else "ALL"
+        cat = parts[3] if len(parts) > 3 else "all"
+        dur_key = parts[4] if len(parts) > 4 else "unknown"
+        page = max(0, int(parts[5])) if len(parts) > 5 and parts[5].isdigit() else 0
+        try:
+            await cq.answer()
+        except Exception:
+            pass
+        await _render_child_s2_duration_items(cq, cc=cc, cat=cat, dur_key=dur_key, page=page)
 
     @r.callback_query(F.data.startswith("cs:s2l:"))
     async def c_s2_list(cq: CallbackQuery) -> None:
@@ -325,10 +517,11 @@ def _build_child_router(reseller_id: int) -> Router:
             f"• <b>Your Balance:</b> {fmt_inr(bal)}\n\n"
             "<i>Instant delivery with Phone Number, 2FA Password &amp; Live OTP Login Code.</i>"
         )
+        back_cb = it.get("_back_cb") or f"cs:dur:{it['country_code']}:all:0"
         kb = KB(
             [B(f"✅ Instant Buy — {fmt_inr(sell_price)}", f"cs:s2b:{iid}", style="success")],
             [B("💳 Deposit Funds", "cs:dep", style="primary")],
-            [B("⬅️ Back", f"cs:s2l:{it['country_code']}:1:all"), B("👑 All Premium", "cs:s2l:ALL:1:all")],
+            [B("⬅️ Back", back_cb), B("👑 All Durations", "cs:dur:ALL:all:0")],
         )
         await safe_edit(cq, text, kb)
 
@@ -359,7 +552,7 @@ def _build_child_router(reseller_id: int) -> Router:
             return await safe_edit(
                 cq,
                 f"❌ <b>Purchase Failed — Refunded!</b>\n{SEP}\nReason: <code>{esc(err)}</code>",
-                KB([B("⬅️ Back to Store", "cs:s2l:ALL:1:all", style="primary")]),
+                KB([B("⬅️ Back to Durations", "cs:dur:ALL:all:0", style="primary")]),
             )
 
         prem_lbl = res.get("premium_label") if res.get("premium_days") is not None else (it.get("premium_label") or "Active 👑")

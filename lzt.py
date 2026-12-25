@@ -17,6 +17,7 @@ _bot_id: int = 0
 _fx_cache: dict[str, float] = {"t": 0.0, "usd_inr": 88.0, "rub_inr": 0.95, "eur_inr": 92.0}
 _bal_id_cache: dict[str, Any] = {"t": 0.0, "id": 0, "uid": 0}
 _country_cache: dict[str, Any] = {"t": 0.0, "codes": []}
+_POOL_CACHE: dict[tuple[str, str, bool, bool], tuple[float, list[dict[str, Any]], int]] = {}
 
 # Core popular countries always included even if live /params fails
 FALLBACK_COUNTRIES: list[str] = sorted(
@@ -437,6 +438,108 @@ async def premium_listings(
 async def country_listings(cc: str, page: int = 1, cat: str = "all") -> tuple[Optional[list[dict[str, Any]]], int, bool, Optional[str]]:
     force_prem = bool(db.get_setting("panel_premium_only", True)) or cat == "premium"
     return await premium_listings(page=page, cc=cc, cat=cat, force_premium=force_prem)
+
+
+async def fetch_premium_pool(
+    cc: str = "",
+    cat: str = "all",
+    force_premium: bool = True,
+    max_pages: int = 5,
+    force_refresh: bool = False,
+) -> tuple[Optional[list[dict[str, Any]]], int, Optional[str]]:
+    """Fetch multiple pages of live Premium accounts (cached 60s) for exact duration bucketing."""
+    cc_key = str(cc or "").upper().strip()
+    if cc_key == "ALL":
+        cc_key = ""
+    my_only = bool(db.get_setting("panel_my_items_only", False))
+    cache_key = (cc_key, str(cat or "all"), bool(force_premium), my_only)
+    now = time.time()
+    if not force_refresh:
+        cached = _POOL_CACHE.get(cache_key)
+        if cached and now - cached[0] < 60.0:
+            return list(cached[1]), cached[2], None
+
+    merged: dict[int, dict[str, Any]] = {}
+    total_reported = 0
+    for pg in range(1, max(1, int(max_pages)) + 1):
+        items, total, has_next, err = await premium_listings(
+            page=pg,
+            cc=cc_key,
+            cat=cat,
+            force_premium=force_premium,
+        )
+        if err:
+            if pg == 1:
+                return None, 0, err
+            break
+        if total > total_reported:
+            total_reported = total
+        if not items:
+            break
+        for it in items:
+            merged[int(it["item_id"])] = it
+        if not has_next:
+            break
+
+    out = list(merged.values())
+    out.sort(key=lambda x: x["my_price"])
+    total_final = max(total_reported, len(out))
+    _POOL_CACHE[cache_key] = (now, out, total_final)
+    return out, total_final, None
+
+
+def _duration_label(days: Optional[int]) -> tuple[str, str]:
+    if days is None or days <= 0:
+        return "Active (No Date)", "Prem"
+    if days == 1:
+        return "1 Day", "1d"
+    if days < 30:
+        return f"{days} Days", f"{days}d"
+    if days >= 365:
+        yrs = round(days / 365.0, 1)
+        return f"{days} Days ({yrs:g} yr)", f"{yrs:g}y"
+    mos = round(days / 30.0, 1)
+    if mos == int(mos):
+        return f"{days} Days ({int(mos)} mo)", f"{days}d"
+    return f"{days} Days (~{mos:g} mo)", f"{days}d"
+
+
+def group_by_duration(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Group live Premium accounts into separate buckets by exact remaining days."""
+    buckets: dict[str, dict[str, Any]] = {}
+    for it in items:
+        raw_days = it.get("premium_days")
+        if isinstance(raw_days, int) and raw_days > 0:
+            key = str(raw_days)
+            sort_days = raw_days
+            lbl, short = _duration_label(raw_days)
+        else:
+            key = "unknown"
+            sort_days = 10**9
+            lbl, short = _duration_label(None)
+        b = buckets.get(key)
+        if b is None:
+            b = {
+                "key": key,
+                "label": lbl,
+                "short": short,
+                "days": raw_days if isinstance(raw_days, int) and raw_days > 0 else None,
+                "sort_days": sort_days,
+                "count": 0,
+                "min_price": float(it["my_price"]),
+                "items": [],
+            }
+            buckets[key] = b
+        b["items"].append(it)
+        b["count"] += 1
+        if float(it["my_price"]) < b["min_price"]:
+            b["min_price"] = float(it["my_price"])
+
+    out = list(buckets.values())
+    for b in out:
+        b["items"].sort(key=lambda x: x["my_price"])
+    out.sort(key=lambda b: b["sort_days"])
+    return out
 
 
 def _extract_login_fields(item: dict[str, Any]) -> tuple[str, str, str]:
