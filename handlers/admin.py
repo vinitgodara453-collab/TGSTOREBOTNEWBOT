@@ -12,7 +12,7 @@ import child_manager
 import db
 import lzt
 from flags import country_name_for, flag_for
-from utils import B, KB, SEP, chunk, esc, fmt_inr, mask_secret, safe_edit
+from utils import B, KB, SEP, chunk, esc, fmt_dt, fmt_inr, mask_secret, safe_edit, vip_badge
 
 router = Router()
 
@@ -35,6 +35,9 @@ class AdmState(StatesGroup):
     broadcast = State()
     reseller_fee = State()
     reseller_tut = State()
+    tkt_reply = State()
+    vip_user = State()
+    promo_create = State()
 
 
 def _is_adm(ev) -> bool:
@@ -56,18 +59,20 @@ async def _del(msg: Message) -> None:
 
 async def render_admin_home(target: CallbackQuery | Message) -> None:
     st = db.get_global_stats()
+    open_t = db.count_open_tickets()
     maint = "🔴 ON" if db.get_setting("maintenance", False) else "🟢 OFF"
     bot_title = str(db.get_setting("bot_title", "TG_X_STOREZBOT"))
     text = (
         f"⚙️ <b>ADMIN PANEL — {esc(bot_title)}</b>\n{SEP}\n"
         f"• <b>Users:</b> {st['total_users']:,} | <b>Total Wallet:</b> {fmt_inr(st['total_balance'])}\n"
         f"• <b>Delivered Orders:</b> {st['total_orders']:,}\n"
-        f"• <b>Pending Deposits:</b> <b>{st['pending_deposits']}</b>\n"
+        f"• <b>Pending Deposits:</b> <b>{st['pending_deposits']}</b> | <b>Open Tickets:</b> <b>{open_t}</b>\n"
         f"• <b>Stock:</b> S1: {st['s1_stock']} | S3: {st['s3_stock']} | <b>Resellers:</b> {st.get('total_resellers', 0)}\n"
         f"• <b>Maintenance:</b> {maint}"
     )
     kb = KB(
-        [B(f"💳 Pending Deposits ({st['pending_deposits']})", "adm:deps", style="success")],
+        [B(f"💳 Pending Deposits ({st['pending_deposits']})", "adm:deps", style="success"), B(f"🎫 Tickets ({open_t})", "adm:tkts", style="primary")],
+        [B("👑 VIP Manager", "adm:vip", style="success"), B("🎁 Promo Codes", "adm:promos", style="success")],
         [B("📦 S1 Stock (Main)", "adm:stk:s1:0", style="primary"), B("📦 S3 Stock (Budget)", "adm:stk:s3:0", style="primary")],
         [B("🌐 S2 Marketplace", "adm:s2", style="primary"), B("🌍 Country Prices", "adm:cty:0", style="success")],
         [B("💼 Reseller Program", "adm:res", style="success"), B("👥 User Balances", "adm:users:0", style="primary")],
@@ -162,6 +167,22 @@ async def cb_dep_ok(cq: CallbackQuery) -> None:
         )
     except Exception:
         pass
+    ref_id = d.get("_ref_id")
+    ref_bonus = float(d.get("_ref_bonus") or 0.0)
+    if ref_id and ref_bonus > 0:
+        try:
+            ref_bal = db.get_balance(int(ref_id))
+            await cq.bot.send_message(
+                int(ref_id),
+                f"🤝 <b>REFERRAL COMMISSION CREDITED!</b>\n{SEP}\n"
+                f"• <b>Earned:</b> <b>+{fmt_inr(ref_bonus)}</b>\n"
+                f"• <b>From Deposit:</b> #{did} ({fmt_inr(d['amount'])})\n"
+                f"• <b>New Balance:</b> <b>{fmt_inr(ref_bal)}</b>",
+                parse_mode="HTML",
+                reply_markup=KB([B("👛 My Wallet", "home:wallet", style="success")]),
+            )
+        except Exception:
+            pass
     await cb_deps(cq)
 
 
@@ -956,3 +977,316 @@ async def msg_adm_res_tut(msg: Message, state: FSMContext) -> None:
     await state.clear()
     await msg.answer("✅ Tutorial URL saved!", reply_markup=KB([B("💼 Reseller Settings", "adm:res")]))
 
+
+# ==================== Support Tickets Inbox ====================
+
+@router.callback_query(F.data == "adm:tkts")
+async def cb_adm_tkts(cq: CallbackQuery, state: FSMContext | None = None) -> None:
+    if not _is_adm(cq):
+        return
+    if state is not None:
+        await state.clear()
+    try:
+        await cq.answer()
+    except Exception:
+        pass
+    tkts = db.list_open_tickets(limit=20)
+    if not tkts:
+        return await safe_edit(
+            cq,
+            f"🎫 <b>SUPPORT TICKETS INBOX</b>\n{SEP}\n<i>All clear — no open tickets.</i>",
+            KB([B("⬅️ Admin Home", "adm:home")]),
+        )
+    lines = []
+    rows = []
+    for t in tkts:
+        ic = "🟢" if t["status"] == "open" else "💬"
+        lines.append(f"{ic} <b>#{t['id']}</b> · <code>{t['user_id']}</code> · [{esc(t['category'])}] — <i>{esc(t['subject'][:32])}</i>")
+        rows.append([B(f"{ic} #{t['id']} · {t['user_id']} · {t['category'][:12]}", f"adm:tkt_view:{t['id']}", style="primary")])
+    rows.append([B("⬅️ Admin Home", "adm:home")])
+    await safe_edit(
+        cq,
+        f"🎫 <b>SUPPORT TICKETS ({len(tkts)})</b>\n{SEP}\n" + "\n".join(lines),
+        KB(*rows),
+    )
+
+
+@router.callback_query(F.data.startswith("adm:tkt_view:"))
+async def cb_adm_tkt_view(cq: CallbackQuery, state: FSMContext | None = None) -> None:
+    if not _is_adm(cq):
+        return
+    if state is not None:
+        await state.clear()
+    tid = int(cq.data.split(":", 2)[2])
+    t = db.get_ticket(tid)
+    if not t:
+        return await cq.answer("Ticket not found.", show_alert=True)
+    try:
+        await cq.answer()
+    except Exception:
+        pass
+    u = db.get_user(t["user_id"]) or {}
+    msgs = db.list_ticket_messages(tid, limit=12)
+    conv = []
+    for m in msgs:
+        who = "👑 Support" if m["sender_role"] == "admin" else f"👤 {esc(u.get('name') or 'User')}"
+        conv.append(f"<b>{who}:</b> {esc(m['message'][:300])}")
+    text = (
+        f"🎫 <b>TICKET #{t['id']} — {esc(t['category'])}</b>\n{SEP}\n"
+        f"• <b>User:</b> {esc(u.get('name') or 'User')} (<code>{t['user_id']}</code>)\n"
+        f"• <b>Status:</b> <b>{str(t['status']).upper()}</b> | <b>Updated:</b> {fmt_dt(t['updated_at'])}\n\n"
+        f"<blockquote>" + "\n\n".join(conv) + "</blockquote>"
+    )
+    rows = []
+    if t["status"] != "closed":
+        rows.append([
+            B("💬 Reply", f"adm:tkt_reply:{tid}", style="success"),
+            B("🔒 Close", f"adm:tkt_close:{tid}", style="danger"),
+        ])
+    rows.append([B("⬅️ Tickets Inbox", "adm:tkts"), B("⚙️ Admin Home", "adm:home")])
+    await safe_edit(cq, text, KB(*rows))
+
+
+@router.callback_query(F.data.startswith("adm:tkt_reply:"))
+async def cb_adm_tkt_reply(cq: CallbackQuery, state: FSMContext) -> None:
+    if not _is_adm(cq):
+        return
+    tid = int(cq.data.split(":", 2)[2])
+    t = db.get_ticket(tid)
+    if not t:
+        return await cq.answer("Ticket not found.", show_alert=True)
+    await state.set_state(AdmState.tkt_reply)
+    await state.update_data(adm_reply_tid=tid)
+    await cq.answer()
+    await safe_edit(
+        cq,
+        f"💬 <b>Admin Reply — Ticket #{tid}</b>\n{SEP}\nSend your reply text (or photo with caption) to send to user <code>{t['user_id']}</code>:",
+        KB([B("❌ Cancel", f"adm:tkt_view:{tid}", style="danger")]),
+    )
+
+
+@router.message(StateFilter(AdmState.tkt_reply))
+async def msg_adm_tkt_reply(msg: Message, state: FSMContext) -> None:
+    if not _is_adm(msg):
+        return
+    data = await state.get_data()
+    tid = int(data.get("adm_reply_tid") or 0)
+    await state.clear()
+    text_body = (msg.text or msg.caption or "").strip()
+    photo_fid = msg.photo[-1].file_id if msg.photo else ""
+    if not tid or (not text_body and not photo_fid):
+        return await msg.answer("Reply cancelled.")
+    t = db.add_ticket_message(tid, "admin", msg.from_user.id, text_body or "[Screenshot]", photo_fid)
+    if not t:
+        return await msg.answer("Ticket not found.")
+    try:
+        if photo_fid:
+            await msg.bot.send_photo(
+                t["user_id"],
+                photo_fid,
+                caption=f"💬 <b>Support Reply — Ticket #{tid}</b>\n{SEP}\n{esc(text_body)}",
+                parse_mode="HTML",
+                reply_markup=KB([B(f"👁 View / Reply #{tid}", f"tkt:view:{tid}", style="primary")]),
+            )
+        else:
+            await msg.bot.send_message(
+                t["user_id"],
+                f"💬 <b>Support Reply — Ticket #{tid}</b>\n{SEP}\n{esc(text_body)}",
+                parse_mode="HTML",
+                reply_markup=KB([B(f"👁 View / Reply #{tid}", f"tkt:view:{tid}", style="primary")]),
+            )
+    except Exception:
+        pass
+    await msg.answer(
+        f"✅ Reply delivered to Ticket <b>#{tid}</b>!",
+        parse_mode="HTML",
+        reply_markup=KB([B(f"👁 View Ticket #{tid}", f"adm:tkt_view:{tid}", style="primary"), B("🎫 Inbox", "adm:tkts")]),
+    )
+
+
+@router.callback_query(F.data.startswith("adm:tkt_close:"))
+async def cb_adm_tkt_close(cq: CallbackQuery) -> None:
+    if not _is_adm(cq):
+        return
+    tid = int(cq.data.split(":", 2)[2])
+    t = db.get_ticket(tid)
+    if not t:
+        return await cq.answer("Ticket not found.", show_alert=True)
+    db.close_ticket(tid)
+    await cq.answer(f"🔒 Ticket #{tid} closed!", show_alert=True)
+    try:
+        await cq.bot.send_message(
+            t["user_id"],
+            f"🔒 Your support ticket <b>#{tid}</b> has been marked as resolved & closed.",
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+    await cb_adm_tkts(cq, None)
+
+
+# ==================== VIP Manager ====================
+
+@router.callback_query(F.data == "adm:vip")
+async def cb_adm_vip(cq: CallbackQuery, state: FSMContext | None = None) -> None:
+    if not _is_adm(cq):
+        return
+    if state is not None:
+        await state.clear()
+    try:
+        await cq.answer()
+    except Exception:
+        pass
+    plans = db.get_vip_plans()
+    lines = [
+        f"• {esc(p['badge'])} — <b>{fmt_inr(p['price'])}</b> / {p.get('days', 30)}d (<b>{float(p.get('discount_pct', 0)):g}% OFF</b>)"
+        for key, p in plans.items()
+    ]
+    rows = [
+        [B("🥈 Assign Silver", "adm:vip_pick:silver", style="primary"), B("🥇 Assign Gold", "adm:vip_pick:gold", style="primary")],
+        [B("💎 Assign Diamond", "adm:vip_pick:diamond", style="success"), B("🚫 Revoke VIP", "adm:vip_pick:none", style="danger")],
+        [B("⬅️ Admin Home", "adm:home")],
+    ]
+    await safe_edit(
+        cq,
+        f"👑 <b>VIP MANAGER</b>\n{SEP}\n" + "\n".join(lines) + "\n\n<i>Tap an action to grant, extend, or revoke VIP for any user ID:</i>",
+        KB(*rows),
+    )
+
+
+@router.callback_query(F.data.startswith("adm:vip_pick:"))
+async def cb_adm_vip_pick(cq: CallbackQuery, state: FSMContext) -> None:
+    if not _is_adm(cq):
+        return
+    tier = cq.data.split(":", 2)[2].lower()
+    if tier not in ("silver", "gold", "diamond", "none"):
+        return await cq.answer("Invalid tier.", show_alert=True)
+    await state.set_state(AdmState.vip_user)
+    await state.update_data(vip_tier=tier)
+    await cq.answer()
+    prompt = (
+        "Send <code>USER_ID</code> to revoke VIP (example: <code>123456789</code>):"
+        if tier == "none"
+        else f"Send <code>USER_ID DAYS</code> to assign <b>{vip_badge(tier)}</b> (example: <code>123456789 30</code>):"
+    )
+    await safe_edit(
+        cq,
+        f"👑 <b>VIP UPDATE — {esc(tier.upper())}</b>\n{SEP}\n{prompt}",
+        KB([B("❌ Cancel", "adm:vip", style="danger")]),
+    )
+
+
+@router.message(StateFilter(AdmState.vip_user), F.text, ~F.text.startswith("/"))
+async def msg_adm_vip_user(msg: Message, state: FSMContext) -> None:
+    if not _is_adm(msg):
+        return
+    data = await state.get_data()
+    tier = str(data.get("vip_tier") or "none").lower()
+    parts = msg.text.strip().split()
+    try:
+        uid = int(parts[0])
+        days = 0 if tier == "none" else (int(parts[1]) if len(parts) >= 2 else 30)
+        assert uid > 0
+    except Exception:
+        return await msg.answer("❌ Format: <code>USER_ID DAYS</code> (e.g. <code>123456789 30</code>)", parse_mode="HTML")
+    if not db.get_user(uid):
+        return await msg.answer(f"❌ User <code>{uid}</code> not found in database.", parse_mode="HTML")
+    await state.clear()
+    exp = db.set_user_vip(uid, "none" if days <= 0 else tier, days=days)
+    if tier == "none" or days <= 0:
+        await msg.answer(f"✅ Revoked VIP from <code>{uid}</code>.", parse_mode="HTML", reply_markup=KB([B("👑 VIP Manager", "adm:vip")]))
+    else:
+        await msg.answer(
+            f"✅ Assigned <b>{vip_badge(tier)}</b> to <code>{uid}</code> until <b>{fmt_dt(exp)}</b>.",
+            parse_mode="HTML",
+            reply_markup=KB([B("👑 VIP Manager", "adm:vip")]),
+        )
+        try:
+            await msg.bot.send_message(
+                uid,
+                f"🎉 <b>VIP UPGRADED!</b>\n{SEP}\n"
+                f"• <b>Tier:</b> <b>{vip_badge(tier)}</b>\n"
+                f"• <b>Valid Until:</b> {fmt_dt(exp)}\n"
+                f"<i>Your automatic VIP checkout discount is now active!</i>",
+                parse_mode="HTML",
+                reply_markup=KB([B("👑 VIP Club", "vip:home", style="success")]),
+            )
+        except Exception:
+            pass
+
+
+# ==================== Promo Codes Manager ====================
+
+@router.callback_query(F.data == "adm:promos")
+async def cb_adm_promos(cq: CallbackQuery, state: FSMContext | None = None) -> None:
+    if not _is_adm(cq):
+        return
+    if state is not None:
+        await state.clear()
+    try:
+        await cq.answer()
+    except Exception:
+        pass
+    codes = db.list_promo_codes(limit=20)
+    lines = []
+    rows = [[B("➕ Create Promo Code", "adm:promo_new", style="success")]]
+    for p in codes:
+        lines.append(f"• <code>{esc(p['code'])}</code> — <b>{fmt_inr(p['amount'])}</b> ({p['used_count']}/{p['max_uses']} used)")
+        rows.append([B(f"🗑 {p['code']} ({fmt_inr(p['amount'])} · {p['used_count']}/{p['max_uses']})", f"adm:promo_del:{p['code']}", style="danger")])
+    rows.append([B("⬅️ Admin Home", "adm:home")])
+    await safe_edit(
+        cq,
+        f"🎁 <b>PROMO CODES ({len(codes)})</b>\n{SEP}\n"
+        + ("\n".join(lines) if lines else "<i>No promo codes created yet.</i>")
+        + "\n\n<i>Tap any code to delete it:</i>",
+        KB(*rows),
+    )
+
+
+@router.callback_query(F.data == "adm:promo_new")
+async def cb_adm_promo_new(cq: CallbackQuery, state: FSMContext) -> None:
+    if not _is_adm(cq):
+        return
+    await state.set_state(AdmState.promo_create)
+    await cq.answer()
+    await safe_edit(
+        cq,
+        f"➕ <b>CREATE PROMO CODE</b>\n{SEP}\n"
+        "Send in 1 line: <code>CODE AMOUNT MAX_USES</code>\n"
+        "Example: <code>VIP50 50 10</code>",
+        KB([B("❌ Cancel", "adm:promos", style="danger")]),
+    )
+
+
+@router.message(StateFilter(AdmState.promo_create), F.text, ~F.text.startswith("/"))
+async def msg_adm_promo_new(msg: Message, state: FSMContext) -> None:
+    if not _is_adm(msg):
+        return
+    parts = msg.text.strip().split()
+    if len(parts) < 2:
+        return await msg.answer("❌ Use format: <code>CODE AMOUNT MAX_USES</code> (e.g. <code>VIP50 50 10</code>)", parse_mode="HTML")
+    code = parts[0]
+    try:
+        amt = float(parts[1].replace("₹", ""))
+        uses = int(parts[2]) if len(parts) >= 3 else 1
+    except Exception:
+        return await msg.answer("❌ Invalid amount or max uses.")
+    ok, res = db.create_promo_code(code, amt, uses, created_by=msg.from_user.id)
+    if not ok:
+        return await msg.answer(f"❌ {esc(res)}", parse_mode="HTML")
+    await state.clear()
+    await msg.answer(
+        f"✅ Promo code <code>{esc(res)}</code> created!\n• Credit: <b>{fmt_inr(amt)}</b>\n• Max Uses: <b>{uses}</b>",
+        parse_mode="HTML",
+        reply_markup=KB([B("🎁 Promo Codes", "adm:promos", style="primary")]),
+    )
+
+
+@router.callback_query(F.data.startswith("adm:promo_del:"))
+async def cb_adm_promo_del(cq: CallbackQuery) -> None:
+    if not _is_adm(cq):
+        return
+    code = cq.data.split(":", 2)[2]
+    ok = db.delete_promo_code(code)
+    await cq.answer(f"Deleted {code}" if ok else "Not found.")
+    await cb_adm_promos(cq, None)

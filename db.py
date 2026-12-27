@@ -72,6 +72,14 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "reseller_enabled": True,
     "reseller_fee": 200.0,
     "reseller_tutorial_url": "",
+    "ref_bonus_pct": 5.0,
+    "vip_enabled": True,
+    "vip_plans": {
+        "silver": {"name": "Silver VIP", "price": 199.0, "days": 30, "discount_pct": 3.0, "badge": "🥈 SILVER VIP", "perks": "3% off every order • Priority OTP • Silver badge"},
+        "gold": {"name": "Gold VIP", "price": 499.0, "days": 30, "discount_pct": 7.0, "badge": "🥇 GOLD VIP", "perks": "7% off every order • Priority Support • Gold badge"},
+        "diamond": {"name": "Diamond VIP", "price": 999.0, "days": 30, "discount_pct": 12.0, "badge": "💎 DIAMOND VIP", "perks": "12% off every order • VIP Drop Alerts • Diamond badge"},
+    },
+    "custom_emojis": {},
 }
 
 
@@ -207,8 +215,62 @@ def init_db() -> None:
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_r_orders_user ON reseller_orders(reseller_id, user_id, id DESC);
+
+            CREATE TABLE IF NOT EXISTS tickets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                category TEXT NOT NULL DEFAULT 'General',
+                subject TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'open',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_tickets_user ON tickets(user_id, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets(status, id DESC);
+
+            CREATE TABLE IF NOT EXISTS ticket_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ticket_id INTEGER NOT NULL,
+                sender_role TEXT NOT NULL,
+                sender_id INTEGER NOT NULL,
+                message TEXT NOT NULL,
+                photo_file_id TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_tkt_msgs ON ticket_messages(ticket_id, id ASC);
+
+            CREATE TABLE IF NOT EXISTS promo_codes (
+                code TEXT PRIMARY KEY,
+                amount REAL NOT NULL,
+                max_uses INTEGER NOT NULL DEFAULT 1,
+                used_count INTEGER NOT NULL DEFAULT 0,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_by INTEGER,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS promo_redemptions (
+                code TEXT NOT NULL,
+                user_id INTEGER NOT NULL,
+                amount REAL NOT NULL,
+                redeemed_at TEXT NOT NULL,
+                PRIMARY KEY (code, user_id)
+            );
             """
         )
+        # Safe auto-migrations for new VIP / referral / settings columns on existing DBs
+        u_cols = {str(r["name"]) for r in c.execute("PRAGMA table_info(users)").fetchall()}
+        migrations = [
+            ("vip_tier", "TEXT NOT NULL DEFAULT 'none'"),
+            ("vip_expires_at", "TEXT"),
+            ("referred_by", "INTEGER"),
+            ("ref_earned", "REAL NOT NULL DEFAULT 0.0"),
+            ("notif_enabled", "INTEGER NOT NULL DEFAULT 1"),
+        ]
+        for col, ddl in migrations:
+            if col not in u_cols:
+                c.execute(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
+
         for k, v in DEFAULT_SETTINGS.items():
             c.execute(
                 "INSERT OR IGNORE INTO settings (key, value_json) VALUES (?, ?)",
@@ -507,12 +569,35 @@ def review_deposit_atomic(deposit_id: int, approved: bool, admin_id: int) -> Opt
             c.rollback()
             return None
         if approved:
+            amt = round(float(row["amount"]), 2)
+            uid = int(row["user_id"])
             c.execute(
                 "UPDATE users SET balance = ROUND(balance + ?, 2), total_deposited = ROUND(total_deposited + ?, 2) WHERE user_id = ?",
-                (round(float(row["amount"]), 2), round(float(row["amount"]), 2), int(row["user_id"])),
+                (amt, amt, uid),
             )
+            # Pay automatic Refer & Earn bonus if user was referred
+            pct_row = c.execute("SELECT value_json FROM settings WHERE key = 'ref_bonus_pct'").fetchone()
+            try:
+                ref_pct = float(json.loads(pct_row["value_json"])) if pct_row else 5.0
+            except Exception:
+                ref_pct = 5.0
+            u_row = c.execute("SELECT referred_by FROM users WHERE user_id = ?", (uid,)).fetchone()
+            ref_id = int(u_row["referred_by"]) if u_row and u_row["referred_by"] else 0
+            ref_bonus = round(amt * max(0.0, min(50.0, ref_pct)) / 100.0, 2) if (ref_id and ref_id != uid and ref_pct > 0) else 0.0
+            if ref_id and ref_bonus > 0:
+                c.execute(
+                    "UPDATE users SET balance = ROUND(balance + ?, 2), ref_earned = ROUND(ref_earned + ?, 2) WHERE user_id = ?",
+                    (ref_bonus, ref_bonus, ref_id),
+                )
+        else:
+            ref_id = 0
+            ref_bonus = 0.0
         c.commit()
-        return dict(c.execute("SELECT * FROM deposits WHERE id = ?", (int(deposit_id),)).fetchone())
+        out = dict(c.execute("SELECT * FROM deposits WHERE id = ?", (int(deposit_id),)).fetchone())
+        if ref_id and ref_bonus > 0:
+            out["_ref_id"] = ref_id
+            out["_ref_bonus"] = ref_bonus
+        return out
 
 
 # ==================== Stock (Server 1 & Server 3) ====================
@@ -611,7 +696,8 @@ def buy_stock_atomic(user_id: int, stock_id: int) -> tuple[Optional[dict[str, An
         item = c.execute("SELECT * FROM stock WHERE id = ? AND status = 'available'", (int(stock_id),)).fetchone()
         if not item:
             return None, "sold_out"
-        price = round(float(item["price"]), 2)
+        orig_price = round(float(item["price"]), 2)
+        price, _, _ = apply_vip_discount(user_id, orig_price)
         bal_row = c.execute("SELECT balance FROM users WHERE user_id = ?", (int(user_id),)).fetchone()
         bal = float(bal_row["balance"]) if bal_row else 0.0
         if bal < price:
@@ -1048,4 +1134,317 @@ def get_r_all_user_ids(reseller_id: int) -> list[int]:
             "SELECT user_id FROM reseller_users WHERE reseller_id = ?", (int(reseller_id),)
         ).fetchall()
         return [int(r["user_id"]) for r in rows]
+
+
+# ==================== VIP Club, Referrals, Tickets, Promo Codes & Leaderboard ====================
+
+def get_vip_plans() -> dict[str, dict[str, Any]]:
+    plans = get_setting("vip_plans", None)
+    if isinstance(plans, dict) and plans:
+        return plans
+    return dict(DEFAULT_SETTINGS["vip_plans"])
+
+
+def get_user_vip(user_id: int) -> tuple[str, Optional[str], float]:
+    """Return (active_tier, expires_at_iso, discount_pct). Auto-clears expired VIP."""
+    u = get_user(user_id)
+    if not u:
+        return "none", None, 0.0
+    tier = str(u.get("vip_tier") or "none").lower()
+    exp = u.get("vip_expires_at")
+    if tier == "none":
+        return "none", None, 0.0
+    if exp:
+        try:
+            exp_dt = datetime.fromisoformat(str(exp).replace("Z", "+00:00"))
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            if exp_dt <= datetime.now(timezone.utc):
+                with _LOCK:
+                    c = _conn()
+                    c.execute("UPDATE users SET vip_tier = 'none', vip_expires_at = NULL WHERE user_id = ?", (int(user_id),))
+                    c.commit()
+                return "none", None, 0.0
+        except Exception:
+            pass
+    plan = get_vip_plans().get(tier) or {}
+    pct = max(0.0, min(50.0, float(plan.get("discount_pct", 0.0) or 0.0)))
+    return tier, exp, pct
+
+
+def apply_vip_discount(user_id: int, price: float) -> tuple[float, float, str]:
+    """Return (final_price, discount_amount, tier_key)."""
+    orig = round(max(0.0, float(price)), 2)
+    tier, _, pct = get_user_vip(user_id)
+    if tier == "none" or pct <= 0:
+        return orig, 0.0, "none"
+    disc = round(orig * pct / 100.0, 2)
+    final = round(max(1.0, orig - disc), 2) if orig > 1.0 else orig
+    disc = round(orig - final, 2)
+    return final, disc, tier
+
+
+def set_user_vip(user_id: int, tier: str, days: int = 30) -> Optional[str]:
+    from datetime import timedelta
+    t = str(tier or "none").lower()
+    with _LOCK:
+        c = _conn()
+        if t == "none" or days <= 0:
+            c.execute("UPDATE users SET vip_tier = 'none', vip_expires_at = NULL WHERE user_id = ?", (int(user_id),))
+            c.commit()
+            return None
+        row = c.execute("SELECT vip_tier, vip_expires_at FROM users WHERE user_id = ?", (int(user_id),)).fetchone()
+        base = datetime.now(timezone.utc)
+        if row and str(row["vip_tier"] or "").lower() == t and row["vip_expires_at"]:
+            try:
+                old_exp = datetime.fromisoformat(str(row["vip_expires_at"]).replace("Z", "+00:00"))
+                if old_exp.tzinfo is None:
+                    old_exp = old_exp.replace(tzinfo=timezone.utc)
+                if old_exp > base:
+                    base = old_exp
+            except Exception:
+                pass
+        new_exp = (base + timedelta(days=int(days))).isoformat()
+        c.execute("UPDATE users SET vip_tier = ?, vip_expires_at = ? WHERE user_id = ?", (t, new_exp, int(user_id)))
+        c.commit()
+        return new_exp
+
+
+def purchase_vip_atomic(user_id: int, tier: str) -> tuple[bool, str, Optional[str]]:
+    plans = get_vip_plans()
+    plan = plans.get(str(tier or "").lower())
+    if not plan:
+        return False, "invalid_tier", None
+    price = round(float(plan.get("price", 0) or 0), 2)
+    days = int(plan.get("days", 30) or 30)
+    if price > 0 and not charge_wallet(user_id, price):
+        return False, "low_balance", None
+    exp = set_user_vip(user_id, tier, days=days)
+    return True, "ok", exp
+
+
+def set_user_notif(user_id: int, enabled: bool) -> None:
+    with _LOCK:
+        c = _conn()
+        c.execute("UPDATE users SET notif_enabled = ? WHERE user_id = ?", (1 if enabled else 0, int(user_id)))
+        c.commit()
+
+
+def attach_referrer(user_id: int, referrer_id: int) -> bool:
+    uid, rid = int(user_id), int(referrer_id)
+    if not uid or not rid or uid == rid:
+        return False
+    with _LOCK:
+        c = _conn()
+        u = c.execute("SELECT referred_by FROM users WHERE user_id = ?", (uid,)).fetchone()
+        if not u or u["referred_by"]:
+            return False
+        ref_exists = c.execute("SELECT 1 FROM users WHERE user_id = ?", (rid,)).fetchone()
+        if not ref_exists:
+            return False
+        c.execute("UPDATE users SET referred_by = ? WHERE user_id = ? AND referred_by IS NULL", (rid, uid))
+        c.commit()
+        return True
+
+
+def get_referral_stats(user_id: int) -> dict[str, Any]:
+    uid = int(user_id)
+    with _LOCK:
+        c = _conn()
+        cnt = int(c.execute("SELECT COUNT(*) FROM users WHERE referred_by = ?", (uid,)).fetchone()[0])
+        u = c.execute("SELECT ref_earned FROM users WHERE user_id = ?", (uid,)).fetchone()
+        earned = float(u["ref_earned"]) if u else 0.0
+    return {
+        "invites": cnt,
+        "earned": round(earned, 2),
+        "bonus_pct": float(get_setting("ref_bonus_pct", 5.0) or 5.0),
+    }
+
+
+def get_user_order_count(user_id: int) -> int:
+    with _LOCK:
+        return int(_conn().execute("SELECT COUNT(*) FROM orders WHERE user_id = ?", (int(user_id),)).fetchone()[0])
+
+
+def get_leaderboard(limit: int = 10) -> dict[str, list[dict[str, Any]]]:
+    lim = max(1, min(20, int(limit)))
+    with _LOCK:
+        c = _conn()
+        top_orders = c.execute(
+            "SELECT u.user_id, u.name, u.vip_tier, u.total_spent, COUNT(o.id) as ord_cnt "
+            "FROM users u LEFT JOIN orders o ON o.user_id = u.user_id "
+            "GROUP BY u.user_id HAVING ord_cnt > 0 OR u.total_spent > 0 "
+            "ORDER BY ord_cnt DESC, u.total_spent DESC LIMIT ?",
+            (lim,),
+        ).fetchall()
+        top_deps = c.execute(
+            "SELECT user_id, name, vip_tier, total_deposited "
+            "FROM users WHERE total_deposited > 0 "
+            "ORDER BY total_deposited DESC LIMIT ?",
+            (lim,),
+        ).fetchall()
+        return {
+            "orders": [dict(r) for r in top_orders],
+            "deposits": [dict(r) for r in top_deps],
+        }
+
+
+# ==================== Support Tickets ====================
+
+def create_ticket(user_id: int, category: str, message: str, photo_file_id: str = "") -> dict[str, Any]:
+    now = utcnow_iso()
+    subj = str(message or "").strip().splitlines()[0][:50] if message else category
+    with _LOCK:
+        c = _conn()
+        cur = c.execute(
+            "INSERT INTO tickets (user_id, category, subject, status, created_at, updated_at) "
+            "VALUES (?, ?, ?, 'open', ?, ?)",
+            (int(user_id), str(category)[:32], subj, now, now),
+        )
+        tid = int(cur.lastrowid)
+        c.execute(
+            "INSERT INTO ticket_messages (ticket_id, sender_role, sender_id, message, photo_file_id, created_at) "
+            "VALUES (?, 'user', ?, ?, ?, ?)",
+            (tid, int(user_id), str(message or "").strip()[:1000], photo_file_id or "", now),
+        )
+        c.commit()
+        return dict(c.execute("SELECT * FROM tickets WHERE id = ?", (tid,)).fetchone())
+
+
+def add_ticket_message(ticket_id: int, sender_role: str, sender_id: int, message: str, photo_file_id: str = "") -> Optional[dict[str, Any]]:
+    now = utcnow_iso()
+    with _LOCK:
+        c = _conn()
+        t = c.execute("SELECT * FROM tickets WHERE id = ?", (int(ticket_id),)).fetchone()
+        if not t:
+            return None
+        new_status = "answered" if sender_role == "admin" else "open"
+        c.execute(
+            "INSERT INTO ticket_messages (ticket_id, sender_role, sender_id, message, photo_file_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (int(ticket_id), sender_role, int(sender_id), str(message or "").strip()[:1000], photo_file_id or "", now),
+        )
+        c.execute("UPDATE tickets SET status = ?, updated_at = ? WHERE id = ?", (new_status, now, int(ticket_id)))
+        c.commit()
+        return dict(c.execute("SELECT * FROM tickets WHERE id = ?", (int(ticket_id),)).fetchone())
+
+
+def get_ticket(ticket_id: int) -> Optional[dict[str, Any]]:
+    with _LOCK:
+        row = _conn().execute("SELECT * FROM tickets WHERE id = ?", (int(ticket_id),)).fetchone()
+        return dict(row) if row else None
+
+
+def list_ticket_messages(ticket_id: int, limit: int = 12) -> list[dict[str, Any]]:
+    with _LOCK:
+        rows = _conn().execute(
+            "SELECT * FROM ticket_messages WHERE ticket_id = ? ORDER BY id DESC LIMIT ?",
+            (int(ticket_id), int(limit)),
+        ).fetchall()
+        return [dict(r) for r in reversed(rows)]
+
+
+def list_user_tickets(user_id: int, limit: int = 12) -> list[dict[str, Any]]:
+    with _LOCK:
+        rows = _conn().execute(
+            "SELECT * FROM tickets WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+            (int(user_id), int(limit)),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def list_open_tickets(limit: int = 20) -> list[dict[str, Any]]:
+    with _LOCK:
+        rows = _conn().execute(
+            "SELECT * FROM tickets WHERE status != 'closed' ORDER BY updated_at DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def count_open_tickets() -> int:
+    with _LOCK:
+        return int(_conn().execute("SELECT COUNT(*) FROM tickets WHERE status = 'open'").fetchone()[0])
+
+
+def close_ticket(ticket_id: int) -> bool:
+    with _LOCK:
+        c = _conn()
+        cur = c.execute("UPDATE tickets SET status = 'closed', updated_at = ? WHERE id = ?", (utcnow_iso(), int(ticket_id)))
+        c.commit()
+        return cur.rowcount == 1
+
+
+# ==================== Promo Codes ====================
+
+def create_promo_code(code: str, amount: float, max_uses: int = 1, created_by: int = 0) -> tuple[bool, str]:
+    clean = str(code or "").strip().upper().replace(" ", "")
+    amt = round(float(amount or 0), 2)
+    uses = max(1, int(max_uses or 1))
+    if not clean or len(clean) < 3 or len(clean) > 24:
+        return False, "Code must be 3–24 characters."
+    if amt <= 0:
+        return False, "Amount must be > 0."
+    with _LOCK:
+        c = _conn()
+        try:
+            c.execute(
+                "INSERT INTO promo_codes (code, amount, max_uses, used_count, is_active, created_by, created_at) "
+                "VALUES (?, ?, ?, 0, 1, ?, ?)",
+                (clean, amt, uses, int(created_by), utcnow_iso()),
+            )
+            c.commit()
+            return True, clean
+        except sqlite3.IntegrityError:
+            c.rollback()
+            return False, "Code already exists."
+
+
+def list_promo_codes(limit: int = 20) -> list[dict[str, Any]]:
+    with _LOCK:
+        rows = _conn().execute(
+            "SELECT * FROM promo_codes ORDER BY created_at DESC LIMIT ?", (int(limit),)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def delete_promo_code(code: str) -> bool:
+    clean = str(code or "").strip().upper()
+    with _LOCK:
+        c = _conn()
+        cur = c.execute("DELETE FROM promo_codes WHERE code = ?", (clean,))
+        c.commit()
+        return cur.rowcount == 1
+
+
+def redeem_promo_atomic(user_id: int, code: str) -> tuple[bool, str, float]:
+    clean = str(code or "").strip().upper().replace(" ", "")
+    uid = int(user_id)
+    if not clean:
+        return False, "Enter a valid promo code.", 0.0
+    with _LOCK:
+        c = _conn()
+        p = c.execute("SELECT * FROM promo_codes WHERE code = ? AND is_active = 1", (clean,)).fetchone()
+        if not p:
+            return False, "❌ Invalid or expired promo code.", 0.0
+        if int(p["used_count"]) >= int(p["max_uses"]):
+            return False, "❌ Promo code usage limit reached.", 0.0
+        dup = c.execute("SELECT 1 FROM promo_redemptions WHERE code = ? AND user_id = ?", (clean, uid)).fetchone()
+        if dup:
+            return False, "⚠️ You already redeemed this promo code.", 0.0
+        amt = round(float(p["amount"]), 2)
+        cur = c.execute(
+            "UPDATE promo_codes SET used_count = used_count + 1 WHERE code = ? AND used_count < max_uses",
+            (clean,),
+        )
+        if cur.rowcount != 1:
+            c.rollback()
+            return False, "❌ Promo code exhausted.", 0.0
+        c.execute(
+            "INSERT INTO promo_redemptions (code, user_id, amount, redeemed_at) VALUES (?, ?, ?, ?)",
+            (clean, uid, amt, utcnow_iso()),
+        )
+        c.execute("UPDATE users SET balance = ROUND(balance + ?, 2) WHERE user_id = ?", (amt, uid))
+        c.commit()
+        return True, f"🎉 Redeemed <b>{clean}</b>!", amt
 

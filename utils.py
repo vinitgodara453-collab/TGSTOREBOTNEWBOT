@@ -153,3 +153,44 @@ async def check_force_join(bot: Any, user_id: int, channels: list[dict[str, Any]
             # If bot isn't admin in a force-join channel, don't lock out legitimate buyers
             continue
     return True
+
+
+def vip_badge(tier: str) -> str:
+    t = str(tier or "none").lower()
+    if t == "diamond":
+        return "💎 DIAMOND VIP"
+    if t == "gold":
+        return "🥇 GOLD VIP"
+    if t == "silver":
+        return "🥈 SILVER VIP"
+    return "⚡️ MEMBER"
+
+
+def vip_short(tier: str) -> str:
+    t = str(tier or "none").lower()
+    if t == "diamond":
+        return "💎"
+    if t == "gold":
+        return "🥇"
+    if t == "silver":
+        return "🥈"
+    return "⚡️"
+
+
+def mask_name(name: str, uid: int = 0) -> str:
+    s = str(name or "").strip()
+    if not s:
+        return f"User #{str(uid)[-4:]}" if uid else "Buyer"
+    if len(s) <= 2:
+        return s[0] + "•"
+    return s[:2] + "•" * min(4, max(2, len(s) - 3)) + s[-1]
+
+
+def E(key: str, fallback: str, custom_map: Optional[dict[str, Any]] = None) -> str:
+    """Return Telegram premium <tg-emoji> when a custom emoji ID is configured, else clean Unicode emoji."""
+    if isinstance(custom_map, dict):
+        cid = str(custom_map.get(key) or "").strip()
+        if cid.isdigit():
+            return f'<tg-emoji emoji-id="{cid}">{fallback}</tg-emoji>'
+    return fallback
+

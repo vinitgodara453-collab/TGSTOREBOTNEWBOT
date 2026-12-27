@@ -9,13 +9,13 @@ from aiogram import BaseMiddleware, Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import BotCommand, CallbackQuery, Message
 
 import child_manager
 import config
 import db
 import lzt
-from handlers import admin, deposit, home, reseller, store
+from handlers import admin, deposit, features, home, reseller, store
 from utils import check_force_join, esc
 
 os.environ["SSL_CERT_FILE"] = certifi.where()
@@ -116,13 +116,28 @@ async def main() -> None:
     dp.callback_query.outer_middleware(GuardMiddleware())
 
     # Admin first so FSM prompts always win
-    for r in (admin.router, deposit.router, reseller.router, store.router, home.router):
+    for r in (admin.router, deposit.router, features.router, reseller.router, store.router, home.router):
         dp.include_router(r)
 
     try:
         await bot.delete_webhook(drop_pending_updates=False)
         me = await bot.get_me()
         lzt.set_bot_id(me.id)
+        features.set_bot_username(me.username or "")
+        try:
+            await bot.set_my_commands([
+                BotCommand(command="start", description="⚡️ Main Terminal"),
+                BotCommand(command="buy", description="🛒 Buy Premium Accounts"),
+                BotCommand(command="vip", description="👑 VIP Club & Discounts"),
+                BotCommand(command="wallet", description="👛 My Wallet"),
+                BotCommand(command="orders", description="📦 My Orders"),
+                BotCommand(command="tickets", description="🎫 My Support Tickets"),
+                BotCommand(command="top", description="🏆 Top Users Leaderboard"),
+                BotCommand(command="refer", description="🤝 Refer & Earn"),
+                BotCommand(command="admin", description="⚙️ Admin Panel"),
+            ])
+        except Exception:
+            pass
         if config.ALLOWED_BOT_ID and me.id != config.ALLOWED_BOT_ID:
             print(f"[bot] WARNING: Running bot ID {me.id} does not match ALLOWED_BOT_ID {config.ALLOWED_BOT_ID}. Server 2 API locked.")
         if me.first_name != config.BOT_TITLE:

@@ -4,13 +4,14 @@ import time
 from typing import Any
 
 from aiogram import F, Router
-from aiogram.types import CallbackQuery
+from aiogram.filters import Command
+from aiogram.types import CallbackQuery, Message
 
 import db
 import lzt
 from flags import country_name_for, flag_for
 from i18n import tr
-from utils import B, KB, SEP, chunk, esc, fmt_inr, safe_edit
+from utils import B, KB, SEP, chunk, esc, fmt_inr, safe_edit, vip_badge
 
 router = Router()
 
@@ -31,6 +32,21 @@ async def _notify_logs(bot, text: str) -> None:
 
 
 # ==================== Choose a Server (Screenshot 2) ====================
+
+@router.message(Command("buy"))
+async def cmd_buy(msg: Message) -> None:
+    if db.get_setting("panel_premium_only", True):
+        return await msg.answer(
+            f"👑 <b>PREMIUM STORE</b>\n{SEP}\n<i>Tap below to browse live accounts grouped by exact Premium validity:</i>",
+            parse_mode="HTML",
+            reply_markup=KB([B("👑 Browse Premium Stock", "s2:dur:ALL:all:0", style="success")]),
+        )
+    await msg.answer(
+        f"🛒 <b>BUY ACCOUNTS</b>\n{SEP}\n<i>Select a server below:</i>",
+        parse_mode="HTML",
+        reply_markup=KB([B("🖥 Choose Server", "store:servers", style="primary")]),
+    )
+
 
 @router.callback_query(F.data == "store:servers")
 async def cb_servers(cq: CallbackQuery) -> None:
@@ -570,23 +586,32 @@ async def cb_s2_view(cq: CallbackQuery) -> None:
     it = cached[1]
     await cq.answer()
     bal = db.get_balance(cq.from_user.id)
+    orig_price = round(float(it["my_price"]), 2)
+    final_price, disc_amt, tier = db.apply_vip_discount(cq.from_user.id, orig_price)
     spam_txt = esc(it["spam"]) if it.get("spam") else "Check on login"
     prem_txt = esc(it.get("premium_label") or ("Active 👑" if it["premium"] else "No"))
+    price_line = (
+        f"• <b>Price:</b> <s>{fmt_inr(orig_price)}</s> <b>{fmt_inr(final_price)}</b> <i>({vip_badge(tier)} -{fmt_inr(disc_amt)})</i>"
+        if disc_amt > 0
+        else f"• <b>Price:</b> <b>{fmt_inr(orig_price)}</b>"
+    )
     text = (
         f"👑 <b>TELEGRAM PREMIUM ACCOUNT</b>\n{SEP}\n"
+        f"<blockquote>"
         f"• <b>Item:</b> {esc(it['title'])}\n"
         f"• <b>Country:</b> {it['flag']} <b>{esc(it['country_name'])}</b>\n"
         f"• <b>Premium Validity:</b> 👑 <b>{prem_txt}</b>\n"
         f"• <b>Stars:</b> ⭐ {it['stars']} | <b>Spam:</b> {spam_txt}\n"
         f"• <b>Listing ID:</b> <code>{it['item_id']}</code>\n"
-        f"• <b>Price:</b> <b>{fmt_inr(it['my_price'])}</b>\n"
-        f"• <b>Your Balance:</b> {fmt_inr(bal)}\n\n"
+        f"{price_line}\n"
+        f"• <b>Your Balance:</b> <b>{fmt_inr(bal)}</b>"
+        f"</blockquote>\n\n"
         "<i>Instant delivery with Phone Number, 2FA Password &amp; Live OTP Login Code.</i>"
     )
     back_cb = it.get("_back_cb") or f"s2:dur:{it['country_code']}:all:0"
     kb = KB(
-        [B(f"✅ Instant Buy — {fmt_inr(it['my_price'])}", f"s2:buy:{iid}", style="success")],
-        [B("💳 Deposit Funds", "dep:start", style="primary")],
+        [B(f"⚡️ Instant Buy — {fmt_inr(final_price)}", f"s2:buy:{iid}", style="success")],
+        [B("💳 Deposit Funds", "dep:start", style="primary"), B("👑 VIP Discount", "vip:home", style="primary")],
         [B("⬅️ Back", back_cb), B("👑 All Durations", "s2:dur:ALL:all:0")],
     )
     await safe_edit(cq, text, kb)
@@ -599,7 +624,8 @@ async def cb_s2_buy(cq: CallbackQuery) -> None:
     if not cached:
         return await cq.answer("Listing expired — please reopen it.", show_alert=True)
     it = cached[1]
-    price = round(float(it["my_price"]), 2)
+    orig_price = round(float(it["my_price"]), 2)
+    price, _disc, _tier = db.apply_vip_discount(cq.from_user.id, orig_price)
     if not db.charge_wallet(cq.from_user.id, price):
         return await cq.answer(tr(_lang(cq.from_user.id), "low_bal"), show_alert=True)
     await cq.answer("⏳ Buying Premium account...")
