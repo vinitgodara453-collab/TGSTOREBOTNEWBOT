@@ -10,6 +10,7 @@ from aiogram.types import CallbackQuery, Message
 
 import child_manager
 import db
+import receiver_db
 import lzt
 from flags import country_name_for, flag_for
 from utils import B, KB, SEP, chunk, esc, fmt_dt, fmt_inr, mask_secret, safe_edit, vip_badge
@@ -60,6 +61,8 @@ async def _del(msg: Message) -> None:
 async def render_admin_home(target: CallbackQuery | Message) -> None:
     st = db.get_global_stats()
     open_t = db.count_open_tickets()
+    rcv_st = receiver_db.get_receiver_stats()
+    rcv_pend = rcv_st["pending_listings"] + rcv_st["pending_withdrawals"]
     maint = "🔴 ON" if db.get_setting("maintenance", False) else "🟢 OFF"
     bot_title = str(db.get_setting("bot_title", "TG_X_STOREZBOT"))
     text = (
@@ -67,6 +70,7 @@ async def render_admin_home(target: CallbackQuery | Message) -> None:
         f"• <b>Users:</b> {st['total_users']:,} | <b>Total Wallet:</b> {fmt_inr(st['total_balance'])}\n"
         f"• <b>Delivered Orders:</b> {st['total_orders']:,}\n"
         f"• <b>Pending Deposits:</b> <b>{st['pending_deposits']}</b> | <b>Open Tickets:</b> <b>{open_t}</b>\n"
+        f"• <b>Receiver Queue:</b> <b>{rcv_st['pending_listings']}</b> listings | <b>{rcv_st['pending_withdrawals']}</b> payouts\n"
         f"• <b>Stock:</b> S1: {st['s1_stock']} | S3: {st['s3_stock']} | <b>Resellers:</b> {st.get('total_resellers', 0)}\n"
         f"• <b>Maintenance:</b> {maint}"
     )
@@ -75,7 +79,8 @@ async def render_admin_home(target: CallbackQuery | Message) -> None:
         [B("👑 VIP Manager", "adm:vip", style="success"), B("🎁 Promo Codes", "adm:promos", style="success")],
         [B("📦 S1 Stock (Main)", "adm:stk:s1:0", style="primary"), B("📦 S3 Stock (Budget)", "adm:stk:s3:0", style="primary")],
         [B("🌐 S2 Marketplace", "adm:s2", style="primary"), B("🌍 Country Prices", "adm:cty:0", style="success")],
-        [B("💼 Reseller Program", "adm:res", style="success"), B("👥 User Balances", "adm:users:0", style="primary")],
+        [B(f"📥 Receiver Desk ({rcv_pend})", "rcvadm:home", style="success"), B("💼 Reseller Program", "adm:res", style="primary")],
+        [B("👥 User Balances", "adm:users:0", style="primary")],
         [B("💳 UPI & QR", "adm:pay", style="primary"), B("🔐 Force Join", "adm:fjoin", style="primary")],
         [B("📢 Broadcast", "adm:bc", style="primary"), B("🖼 Welcome Banner", "adm:banner")],
         [B("🆘 Support Link", "adm:sup"), B(f"🔧 Maint: {maint}", "adm:maint", style="danger")],

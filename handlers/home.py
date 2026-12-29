@@ -7,6 +7,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message, ReplyKeyboardRemove
 
 import db
+import receiver_db
 from flags import flag_for
 from i18n import tr
 from utils import B, KB, SEP, check_force_join, esc, fmt_dt, fmt_inr, normalize_support, safe_edit, vip_badge
@@ -48,6 +49,9 @@ async def build_home(user_id: int, full_name: str):
     )
     rows = [
         [B("🛒 Buy Accounts", "store:servers", style="primary")],
+        [B("📥 ꜱᴇʟʟ ᴀᴄᴄᴏᴜɴᴛ", "rcv:sell", style="success"), B("💵 ʀᴀᴛᴇ ʟɪꜱᴛ", "rcv:rates", style="primary")],
+        [B("📋 ᴍʏ ʟɪꜱᴛɪɴɢꜱ", "rcv:listings", style="primary"), B("💸 ᴡɪᴛʜᴅʀᴀᴡ", "rcv:claim", style="success")],
+        [B("❓ ʜᴏᴡ ɪᴛ ᴡᴏʀᴋꜱ", "rcv:how", style="primary"), B("📜 ᴘᴀʏᴏᴜᴛꜱ", "rcv:whist", style="primary")],
         [B("👛 Wallet", "home:wallet", style="success"), B("💳 Add Funds", "dep:start", style="success")],
         [B("📦 My Orders", "home:orders:0", style="primary"), B("📊 Live Sales", "home:sales", style="primary")],
         [B("👑 VIP Club", "vip:home", style="success"), B("🏆 Top Users", "lb:orders", style="primary")],
@@ -57,7 +61,14 @@ async def build_home(user_id: int, full_name: str):
     ]
     if db.is_admin(user_id):
         open_t = db.count_open_tickets()
-        t_lbl = f" ({open_t}🎫)" if open_t else ""
+        rcv_st = receiver_db.get_receiver_stats()
+        rcv_p = rcv_st["pending_listings"] + rcv_st["pending_withdrawals"]
+        badges = []
+        if open_t:
+            badges.append(f"{open_t}🎫")
+        if rcv_p:
+            badges.append(f"{rcv_p}📥")
+        t_lbl = f" ({' · '.join(badges)})" if badges else ""
         rows.append([B(f"⚡️ Admin Panel{t_lbl}", "adm:home", style="danger")])
     return text, KB(*rows)
 
@@ -118,6 +129,7 @@ async def cmd_start(msg: Message, state: FSMContext, command: CommandObject = No
 async def cmd_wallet(msg: Message) -> None:
     u = db.get_user(msg.from_user.id) or {}
     tier, _exp, disc_pct = db.get_user_vip(msg.from_user.id)
+    rt = receiver_db.get_user_receiver_totals(msg.from_user.id)
     text = (
         f"👛 <b>MY WALLET</b>\n{SEP}\n"
         f"<blockquote>"
@@ -125,14 +137,16 @@ async def cmd_wallet(msg: Message) -> None:
         f"👑 <b>Rank:</b> {vip_badge(tier)} ({disc_pct:g}% off)\n"
         f"💰 <b>Balance:</b> <b>{fmt_inr(u.get('balance', 0))}</b>\n"
         f"📥 <b>Total Deposited:</b> {fmt_inr(u.get('total_deposited', 0))}\n"
-        f"💸 <b>Total Spent:</b> {fmt_inr(u.get('total_spent', 0))}"
+        f"💸 <b>Total Spent:</b> {fmt_inr(u.get('total_spent', 0))}\n"
+        f"💵 <b>Seller Earned:</b> {fmt_inr(rt['earned'])}  |  <b>Withdrawn:</b> {fmt_inr(rt['withdrawn'])}"
         f"</blockquote>"
     )
     await msg.answer(
         text,
         parse_mode="HTML",
         reply_markup=KB(
-            [B("💳 Add Funds", "dep:start", style="success"), B("🎁 Redeem Code", "promo:home", style="primary")],
+            [B("💳 Add Funds", "dep:start", style="success"), B("💸 ᴡɪᴛʜᴅʀᴀᴡ", "rcv:claim", style="success")],
+            [B("📋 ᴍʏ ʟɪꜱᴛɪɴɢꜱ", "rcv:listings", style="primary"), B("🎁 Redeem Code", "promo:home", style="primary")],
             [B("🏠 Main Menu", "home:main")],
         ),
     )
@@ -244,22 +258,31 @@ async def cb_wallet(cq: CallbackQuery) -> None:
     await cq.answer()
     u = db.get_user(cq.from_user.id) or {}
     lang = _lang(cq.from_user.id)
-    deps = db.list_user_deposits(cq.from_user.id, limit=4)
+    rt = receiver_db.get_user_receiver_totals(cq.from_user.id)
+    deps = db.list_user_deposits(cq.from_user.id, limit=3)
     dep_lines = []
     for d in deps:
         ic = "✅" if d["status"] == "approved" else ("❌" if d["status"] == "rejected" else "⏳")
         dep_lines.append(f"• {ic} {fmt_inr(d['amount'])} — <i>{d['status'].title()}</i> ({fmt_dt(d['created_at'])})")
     dep_block = "\n".join(dep_lines) if dep_lines else "<i>No recent deposits yet.</i>"
+    txs = receiver_db.list_wallet_tx(cq.from_user.id, limit=3)
+    tx_lines = []
+    for t in txs:
+        sign = "+" if float(t["amount"]) >= 0 else "-"
+        tx_lines.append(f"• {sign}{fmt_inr(abs(float(t['amount'])))} — <i>{esc(t['note'])}</i>")
+    tx_block = "\n\n<b>Recent Receiver Ledger:</b>\n" + "\n".join(tx_lines) if tx_lines else ""
     text = (
         f"{tr(lang, 'wallet_title')}\n{SEP}\n"
         f"• <b>User ID:</b> <code>{cq.from_user.id}</code>\n"
         f"• <b>Available Balance:</b> <b>{fmt_inr(u.get('balance', 0))}</b>\n"
         f"• <b>Total Deposited:</b> {fmt_inr(u.get('total_deposited', 0))}\n"
-        f"• <b>Total Spent:</b> {fmt_inr(u.get('total_spent', 0))}\n\n"
-        f"<b>Recent Deposits:</b>\n{dep_block}"
+        f"• <b>Total Spent:</b> {fmt_inr(u.get('total_spent', 0))}\n"
+        f"• <b>Seller Earned:</b> {fmt_inr(rt['earned'])}  |  <b>Withdrawn:</b> {fmt_inr(rt['withdrawn'])}\n\n"
+        f"<b>Recent Deposits:</b>\n{dep_block}{tx_block}"
     )
     kb = KB(
-        [B("💳 Deposit Funds (UPI)", "dep:start", style="success")],
+        [B("💳 Deposit Funds (UPI)", "dep:start", style="success"), B("💸 ᴡɪᴛʜᴅʀᴀᴡ", "rcv:claim", style="success")],
+        [B("📋 ᴍʏ ʟɪꜱᴛɪɴɢꜱ", "rcv:listings", style="primary"), B("📜 ᴘᴀʏᴏᴜᴛꜱ", "rcv:whist", style="primary")],
         [B(tr(lang, "btn_orders"), "home:orders:0", style="primary"), B(tr(lang, "btn_back"), "home:main")],
     )
     await safe_edit(cq, text, kb)

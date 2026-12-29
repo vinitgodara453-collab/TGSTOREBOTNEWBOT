@@ -15,7 +15,8 @@ import child_manager
 import config
 import db
 import lzt
-from handlers import admin, deposit, features, home, reseller, store
+import receiver_db
+from handlers import admin, deposit, features, home, receiver, reseller, store
 from utils import check_force_join, esc
 
 os.environ["SSL_CERT_FILE"] = certifi.where()
@@ -109,14 +110,15 @@ async def start_health_server():
 async def main() -> None:
     health_runner = await start_health_server()
     db.init_db()
+    receiver_db.init_db()
 
     bot = Bot(config.BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher(storage=MemoryStorage())
     dp.message.outer_middleware(GuardMiddleware())
     dp.callback_query.outer_middleware(GuardMiddleware())
 
-    # Admin first so FSM prompts always win
-    for r in (admin.router, deposit.router, features.router, reseller.router, store.router, home.router):
+    # Global /cancel first, then admin so FSM prompts always win
+    for r in (receiver.cancel_router, admin.router, deposit.router, features.router, reseller.router, store.router, receiver.router, home.router):
         dp.include_router(r)
 
     try:
@@ -126,10 +128,16 @@ async def main() -> None:
         features.set_bot_username(me.username or "")
         try:
             await bot.set_my_commands([
-                BotCommand(command="start", description="⚡️ Main Terminal"),
+                BotCommand(command="start", description="🏠 Start"),
+                BotCommand(command="sell", description="📥 Sell an account"),
+                BotCommand(command="rates", description="💵 Rate list"),
+                BotCommand(command="listings", description="📋 My listings"),
+                BotCommand(command="wallet", description="👛 My wallet"),
+                BotCommand(command="claim", description="💸 Withdraw my balance"),
+                BotCommand(command="how", description="❓ How it works"),
+                BotCommand(command="cancel", description="❌ Cancel current action"),
                 BotCommand(command="buy", description="🛒 Buy Premium Accounts"),
                 BotCommand(command="vip", description="👑 VIP Club & Discounts"),
-                BotCommand(command="wallet", description="👛 My Wallet"),
                 BotCommand(command="orders", description="📦 My Orders"),
                 BotCommand(command="tickets", description="🎫 My Support Tickets"),
                 BotCommand(command="top", description="🏆 Top Users Leaderboard"),

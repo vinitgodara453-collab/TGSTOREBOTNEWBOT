@@ -15,3 +15,18 @@ Premium Telegram account store bot built with **aiogram 3**, featuring:
 2. Add a Volume mounted at `/data` (keeps SQLite data safe across redeploys).
 3. Add Variables from `.env.example` (`BOT_TOKEN`, `ADMIN_IDS`, `UPI_ID`, optional `LSZ_API_TOKEN`).
 4. Deploy — Railway runs `python bot.py` automatically.
+
+## Integrated Receiver / Seller Desk
+
+Added seamlessly alongside the existing Store bot (shared wallet balance & single Railway deployment):
+
+| Command | Menu Label | Purpose |
+| --- | --- | --- |
+| `/sell` | `📥 Sell an account` | 4-step listing submission wizard |
+| `/rates` | `💵 Rate list` | View live country & tier payout rates |
+| `/listings` | `📋 My listings` | Track & cancel pending submissions |
+| `/claim` | `💸 Withdraw my balance` | Request payout via UPI / Bank / USDT |
+| `/how` | `❓ How it works` | Step-by-step guide & safety notice |
+| `/cancel` | `❌ Cancel current action` | Cancel any active wizard |
+
+Admins manage pending listings, payout queues, live rates, and minimum withdrawal thresholds via **Admin Panel → Receiver Desk**.
