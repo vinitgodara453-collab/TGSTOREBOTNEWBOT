@@ -252,10 +252,26 @@ def list_user_listings(user_id: int, limit: int = 20) -> list[dict[str, Any]]:
 def list_pending_listings(limit: int = 20) -> list[dict[str, Any]]:
     with db._LOCK:
         rows = db._conn().execute(
-            "SELECT * FROM receiver_listings WHERE status = 'pending' ORDER BY id ASC LIMIT ?",
+            "SELECT * FROM receiver_listings WHERE status IN ('pending', 'reviewing') "
+            "ORDER BY CASE status WHEN 'reviewing' THEN 0 ELSE 1 END, id ASC LIMIT ?",
             (int(limit),),
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+def mark_listing_reviewing(listing_id: int, admin_id: int) -> Optional[dict[str, Any]]:
+    """Move a pending listing into 'reviewing' escrow stage."""
+    with db._LOCK:
+        c = db._conn()
+        cur = c.execute(
+            "UPDATE receiver_listings SET status = 'reviewing', reviewed_by = ? "
+            "WHERE id = ? AND status = 'pending'",
+            (int(admin_id), int(listing_id)),
+        )
+        if cur.rowcount == 0:
+            return None
+        c.commit()
+        return dict(c.execute("SELECT * FROM receiver_listings WHERE id = ?", (int(listing_id),)).fetchone())
 
 
 def cancel_user_listing(listing_id: int, user_id: int) -> bool:
@@ -271,17 +287,17 @@ def cancel_user_listing(listing_id: int, user_id: int) -> bool:
 
 
 def review_listing(listing_id: int, approved: bool, admin_id: int, note: str = "") -> Optional[dict[str, Any]]:
-    """Atomically approve (credit shared users.balance) or reject a pending listing."""
+    """Atomically approve (credit shared users.balance) or reject a pending/reviewing listing."""
     with db._LOCK:
         c = db._conn()
         row = c.execute("SELECT * FROM receiver_listings WHERE id = ?", (int(listing_id),)).fetchone()
-        if not row or row["status"] != "pending":
+        if not row or row["status"] not in ("pending", "reviewing"):
             return None
         new_status = "approved" if approved else "rejected"
         now_iso = db.utcnow_iso()
         cur = c.execute(
             "UPDATE receiver_listings SET status = ?, admin_note = ?, reviewed_at = ?, reviewed_by = ? "
-            "WHERE id = ? AND status = 'pending'",
+            "WHERE id = ? AND status IN ('pending', 'reviewing')",
             (new_status, str(note or "")[:120], now_iso, int(admin_id), int(listing_id)),
         )
         if cur.rowcount == 0:
@@ -357,6 +373,15 @@ def list_user_withdrawals(user_id: int, limit: int = 10) -> list[dict[str, Any]]
         return [dict(r) for r in rows]
 
 
+def get_withdrawal(wd_id: int) -> Optional[dict[str, Any]]:
+    with db._LOCK:
+        row = db._conn().execute(
+            "SELECT * FROM receiver_withdrawals WHERE id = ?",
+            (int(wd_id),),
+        ).fetchone()
+        return dict(row) if row else None
+
+
 def list_pending_withdrawals(limit: int = 20) -> list[dict[str, Any]]:
     with db._LOCK:
         rows = db._conn().execute(
@@ -428,7 +453,7 @@ def get_user_receiver_totals(user_id: int) -> dict[str, Any]:
         )
         pending_l = int(
             c.execute(
-                "SELECT COUNT(*) FROM receiver_listings WHERE user_id = ? AND status = 'pending'",
+                "SELECT COUNT(*) FROM receiver_listings WHERE user_id = ? AND status IN ('pending', 'reviewing')",
                 (uid,),
             ).fetchone()[0]
         )
@@ -451,7 +476,7 @@ def get_receiver_stats() -> dict[str, Any]:
         c = db._conn()
         return {
             "pending_listings": int(
-                c.execute("SELECT COUNT(*) FROM receiver_listings WHERE status = 'pending'").fetchone()[0]
+                c.execute("SELECT COUNT(*) FROM receiver_listings WHERE status IN ('pending', 'reviewing')").fetchone()[0]
             ),
             "approved_listings": int(
                 c.execute("SELECT COUNT(*) FROM receiver_listings WHERE status = 'approved'").fetchone()[0]

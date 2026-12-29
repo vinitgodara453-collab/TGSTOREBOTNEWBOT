@@ -59,6 +59,8 @@ class WithdrawState(StatesGroup):
 class RcvAdminState(StatesGroup):
     add_rate = State()
     min_wd = State()
+    reject_reason = State()
+    payout_utr = State()
 
 
 def _is_adm(ev) -> bool:
@@ -351,8 +353,23 @@ async def cb_sell_submit(cq: CallbackQuery, state: FSMContext) -> None:
 
 # ==================== My Listings (/listings) ====================
 
+def _escrow_bar(status: str) -> str:
+    s = str(status or "").lower()
+    if s == "pending":
+        return "🟢 Submitted → ⚪ Review → ⚪ Approved → ⚪ Paid"
+    if s == "reviewing":
+        return "✅ Submitted → 🟡 Review → ⚪ Approved → ⚪ Paid"
+    if s == "approved":
+        return "✅ Submitted → ✅ Review → ✅ Approved → 🟢 Credited"
+    if s == "rejected":
+        return "✅ Submitted → ❌ Rejected"
+    if s == "cancelled":
+        return "🚫 Cancelled"
+    return s.title()
+
+
 def _listings_view(user_id: int):
-    items = receiver_db.list_user_listings(user_id, limit=12)
+    items = receiver_db.list_user_listings(user_id, limit=10)
     if not items:
         return (
             f"📋 <b>{sc('MY LISTINGS')}</b>\n{SEP}\n<i>Abhi tak koi listing submit nahi ki hai.</i>",
@@ -361,14 +378,16 @@ def _listings_view(user_id: int):
                 [B(f"⬅️ {sc('MAIN MENU')}", "home:main", style="primary")],
             ),
         )
-    ic_map = {"pending": "⏳", "approved": "✅", "rejected": "❌", "cancelled": "🚫"}
+    ic_map = {"pending": "⏳", "reviewing": "🔍", "approved": "✅", "rejected": "❌", "cancelled": "🚫"}
     lines = []
     rows = []
     for x in items:
         ic = ic_map.get(x["status"], "•")
-        note = f" — <i>{esc(x['admin_note'])}</i>" if x["admin_note"] else ""
+        status_lbl = "Under Review" if x["status"] == "reviewing" else x["status"].title()
+        note = f"\n   📝 <i>Note: {esc(x['admin_note'])}</i>" if x["admin_note"] else ""
         lines.append(
-            f"{ic} <code>{esc(x['ref'])}</code> · {x['flag']} {esc(x['label'][:24])} · <b>{fmt_inr(x['quoted_rate'])}</b> ({x['status'].title()}){note}"
+            f"{ic} <code>{esc(x['ref'])}</code> · {x['flag']} {esc(x['label'][:24])} · <b>{fmt_inr(x['quoted_rate'])}</b> (<i>{status_lbl}</i>)\n"
+            f"   {_escrow_bar(x['status'])}{note}"
         )
         if x["status"] == "pending":
             rows.append([B(f"❌ {sc('CANCEL')} {x['ref']}", f"rcv:lcan:{x['id']}", style="danger")])
@@ -379,7 +398,7 @@ def _listings_view(user_id: int):
         ]
     )
     rows.append([B(f"⬅️ {sc('MAIN MENU')}", "home:main", style="primary")])
-    text = f"📋 <b>{sc('MY LISTINGS')}</b> ({len(items)})\n{SEP}\n" + "\n".join(lines)
+    text = f"📋 <b>{sc('MY LISTINGS')}</b> ({len(items)})\n{SEP}\n" + "\n\n".join(lines)
     return text, KB(*rows)
 
 
@@ -458,8 +477,9 @@ def _whist_view(user_id: int):
     for w in items:
         ic = ic_map.get(w["status"], "•")
         lbl = "Refunded" if w["status"] == "rejected" else w["status"].title()
+        note = f"\n   🧾 <b>Ref/UTR:</b> <code>{esc(w['admin_note'])}</code>" if w["admin_note"] and w["admin_note"] not in ("Paid", "Refunded") else ""
         lines.append(
-            f"{ic} <code>{esc(w['ref'])}</code> · <b>{fmt_inr(w['amount'])}</b> · {esc(w['method'])} — <i>{lbl}</i> ({fmt_dt(w['created_at'])})"
+            f"{ic} <code>{esc(w['ref'])}</code> · <b>{fmt_inr(w['amount'])}</b> · {esc(w['method'])} — <i>{lbl}</i> ({fmt_dt(w['created_at'])}){note}"
         )
     return (
         f"📜 <b>{sc('PAYOUT HISTORY')}</b> ({len(items)})\n{SEP}\n" + "\n".join(lines),
@@ -654,17 +674,41 @@ async def cb_rcvadm_lsts(cq: CallbackQuery) -> None:
     lines = []
     rows = []
     for x in items:
+        st_ic = "🔍" if x["status"] == "reviewing" else "⏳"
         lines.append(
-            f"• <code>{esc(x['ref'])}</code> · {x['flag']} {esc(x['label'][:22])} · <b>{fmt_inr(x['quoted_rate'])}</b> (UID: <code>{x['user_id']}</code>)"
+            f"{st_ic} <code>{esc(x['ref'])}</code> · {x['flag']} {esc(x['label'][:22])} · <b>{fmt_inr(x['quoted_rate'])}</b> (UID: <code>{x['user_id']}</code>)"
         )
-        rows.append(
-            [
-                B(f"✅ {x['ref']}", f"rcvadm:lapp:{x['id']}", style="success"),
-                B(f"❌ {x['ref']}", f"rcvadm:lrej:{x['id']}", style="danger"),
-            ]
-        )
+        btn_row = []
+        if x["status"] == "pending":
+            btn_row.append(B(f"🔍 Review", f"rcvadm:lrev:{x['id']}", style="primary"))
+        btn_row.append(B(f"✅ {x['ref']}", f"rcvadm:lapp:{x['id']}", style="success"))
+        btn_row.append(B(f"❌ {x['ref']}", f"rcvadm:lrej:{x['id']}", style="danger"))
+        rows.append(btn_row)
     rows.append([B(f"⬅️ {sc('BACK')}", "rcvadm:home", style="primary")])
-    await safe_edit(cq, f"📋 <b>{sc('PENDING LISTINGS')}</b> ({len(items)})\n{SEP}\n" + "\n".join(lines), KB(*rows))
+    await safe_edit(cq, f"📋 <b>{sc('LISTINGS QUEUE')}</b> ({len(items)})\n{SEP}\n" + "\n".join(lines), KB(*rows))
+
+
+@router.callback_query(F.data.startswith("rcvadm:lrev:"))
+async def cb_rcvadm_lrev(cq: CallbackQuery) -> None:
+    if not _is_adm(cq):
+        return await cq.answer("Admins only.", show_alert=True)
+    lid = int(cq.data.split(":", 2)[2])
+    rev = receiver_db.mark_listing_reviewing(lid, cq.from_user.id)
+    if not rev:
+        return await cq.answer("Already reviewing or reviewed.", show_alert=True)
+    await cq.answer("🔍 Marked Under Review!")
+    try:
+        await cq.bot.send_message(
+            rev["user_id"],
+            f"🔍 <b>Listing Under Review</b>\n{SEP}\n"
+            f"• <b>Ref:</b> <code>{esc(rev['ref'])}</code>\n"
+            f"• <b>Country:</b> {rev['flag']} {esc(rev['country_name'])}\n"
+            f"{_escrow_bar('reviewing')}",
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+    await cb_rcvadm_lsts(cq)
 
 
 @router.callback_query(F.data.startswith("rcvadm:lapp:"))
@@ -672,7 +716,7 @@ async def cb_rcvadm_lapp(cq: CallbackQuery) -> None:
     if not _is_adm(cq):
         return await cq.answer("Admins only.", show_alert=True)
     lid = int(cq.data.split(":", 2)[2])
-    rev = receiver_db.review_listing(lid, approved=True, admin_id=cq.from_user.id, note="Verified")
+    rev = receiver_db.review_listing(lid, approved=True, admin_id=cq.from_user.id, note="Verified & credited")
     if not rev:
         return await cq.answer("Already reviewed.", show_alert=True)
     await cq.answer(f"✅ Approved & credited {fmt_inr(rev['quoted_rate'])}!", show_alert=True)
@@ -683,7 +727,8 @@ async def cb_rcvadm_lapp(cq: CallbackQuery) -> None:
             f"✅ <b>Listing Approved!</b>\n{SEP}\n"
             f"• <b>Ref:</b> <code>{esc(rev['ref'])}</code>\n"
             f"• <b>Credited:</b> <b>{fmt_inr(rev['quoted_rate'])}</b>\n"
-            f"• <b>New Wallet Balance:</b> <b>{fmt_inr(new_bal)}</b>",
+            f"• <b>New Wallet Balance:</b> <b>{fmt_inr(new_bal)}</b>\n"
+            f"{_escrow_bar('approved')}",
             parse_mode="HTML",
         )
     except Exception:
@@ -691,26 +736,80 @@ async def cb_rcvadm_lapp(cq: CallbackQuery) -> None:
     await cb_rcvadm_lsts(cq)
 
 
-@router.callback_query(F.data.startswith("rcvadm:lrej:"))
-async def cb_rcvadm_lrej(cq: CallbackQuery) -> None:
-    if not _is_adm(cq):
-        return await cq.answer("Admins only.", show_alert=True)
-    lid = int(cq.data.split(":", 2)[2])
-    rev = receiver_db.review_listing(lid, approved=False, admin_id=cq.from_user.id, note="Rejected")
+async def _do_reject_listing(bot, admin_id: int, lid: int, reason: str, target: CallbackQuery | Message) -> None:
+    clean_reason = (reason or "Did not meet desk guidelines").strip()[:120]
+    rev = receiver_db.review_listing(lid, approved=False, admin_id=admin_id, note=clean_reason)
     if not rev:
-        return await cq.answer("Already reviewed.", show_alert=True)
-    await cq.answer("❌ Listing rejected.", show_alert=True)
+        await safe_edit(target, "⚠️ Listing already reviewed.", KB([B(f"⬅️ {sc('BACK')}", "rcvadm:lsts", style="primary")]))
+        return
     try:
-        await cq.bot.send_message(
+        await bot.send_message(
             rev["user_id"],
             f"❌ <b>Listing Rejected</b>\n{SEP}\n"
             f"• <b>Ref:</b> <code>{esc(rev['ref'])}</code>\n"
-            f"• <b>Country:</b> {rev['flag']} {esc(rev['country_name'])}",
+            f"• <b>Country:</b> {rev['flag']} {esc(rev['country_name'])}\n"
+            f"• <b>Reason:</b> <i>{esc(clean_reason)}</i>\n"
+            f"{_escrow_bar('rejected')}",
             parse_mode="HTML",
         )
     except Exception:
         pass
-    await cb_rcvadm_lsts(cq)
+    await safe_edit(
+        target,
+        f"❌ Rejected <code>{esc(rev['ref'])}</code>\n📝 <b>Reason:</b> <i>{esc(clean_reason)}</i>",
+        KB([B(f"📋 {sc('LISTINGS QUEUE')}", "rcvadm:lsts", style="primary")]),
+    )
+
+
+@router.callback_query(F.data.startswith("rcvadm:lrej:"))
+async def cb_rcvadm_lrej(cq: CallbackQuery, state: FSMContext) -> None:
+    if not _is_adm(cq):
+        return await cq.answer("Admins only.", show_alert=True)
+    lid = int(cq.data.split(":", 2)[2])
+    lst = receiver_db.get_listing(lid)
+    if not lst or lst["status"] not in ("pending", "reviewing"):
+        return await cq.answer("Already reviewed.", show_alert=True)
+    await state.set_state(RcvAdminState.reject_reason)
+    await state.update_data(reject_lid=lid)
+    await cq.answer()
+    kb = KB(
+        [B("Incomplete details", f"rcvadm:lrejr:{lid}:0", style="danger")],
+        [B("Mismatch / invalid proof", f"rcvadm:lrejr:{lid}:1", style="danger")],
+        [B("Duplicate listing", f"rcvadm:lrejr:{lid}:2", style="danger")],
+        [B(f"⬅️ {sc('CANCEL')}", "rcvadm:lsts", style="primary")],
+    )
+    await safe_edit(
+        cq,
+        f"❌ <b>{sc('REJECT')} {esc(lst['ref'])}</b>\n{SEP}\n"
+        f"Select a quick rejection reason or type a custom note:",
+        kb,
+    )
+
+
+_REJECT_PRESETS = ["Incomplete details", "Mismatch / invalid proof", "Duplicate listing"]
+
+
+@router.callback_query(F.data.startswith("rcvadm:lrejr:"))
+async def cb_rcvadm_lrej_preset(cq: CallbackQuery, state: FSMContext) -> None:
+    if not _is_adm(cq):
+        return await cq.answer("Admins only.", show_alert=True)
+    parts = cq.data.split(":")
+    lid = int(parts[2])
+    idx = int(parts[3])
+    reason = _REJECT_PRESETS[idx] if 0 <= idx < len(_REJECT_PRESETS) else "Rejected by admin"
+    await state.clear()
+    await cq.answer("❌ Rejecting...")
+    await _do_reject_listing(cq.bot, cq.from_user.id, lid, reason, cq)
+
+
+@router.message(RcvAdminState.reject_reason, F.text, ~F.text.startswith("/"))
+async def msg_rcvadm_reject_reason(msg: Message, state: FSMContext) -> None:
+    if not _is_adm(msg):
+        return
+    data = await state.get_data()
+    lid = int(data.get("reject_lid") or 0)
+    await state.clear()
+    await _do_reject_listing(msg.bot, msg.from_user.id, lid, msg.text or "", msg)
 
 
 @router.callback_query(F.data == "rcvadm:wds")
@@ -741,27 +840,71 @@ async def cb_rcvadm_wds(cq: CallbackQuery) -> None:
     await safe_edit(cq, f"💸 <b>{sc('PENDING PAYOUTS')}</b> ({len(items)})\n{SEP}\n" + "\n".join(lines), KB(*rows))
 
 
-@router.callback_query(F.data.startswith("rcvadm:wpay:"))
-async def cb_rcvadm_wpay(cq: CallbackQuery) -> None:
-    if not _is_adm(cq):
-        return await cq.answer("Admins only.", show_alert=True)
-    wid = int(cq.data.split(":", 2)[2])
-    rev = receiver_db.review_withdrawal(wid, paid=True, admin_id=cq.from_user.id, note="Paid")
+async def _do_mark_paid(bot, admin_id: int, wid: int, utr_note: str, target: CallbackQuery | Message) -> None:
+    clean_utr = (utr_note or "").strip()[:120]
+    rev = receiver_db.review_withdrawal(wid, paid=True, admin_id=admin_id, note=clean_utr or "Paid")
     if not rev:
-        return await cq.answer("Already reviewed.", show_alert=True)
-    await cq.answer("✅ Marked paid!", show_alert=True)
+        await safe_edit(target, "⚠️ Withdrawal already reviewed.", KB([B(f"⬅️ {sc('BACK')}", "rcvadm:wds", style="primary")]))
+        return
+    utr_line = f"\n• <b>UTR / TxID:</b> <code>{esc(clean_utr)}</code>" if clean_utr else ""
     try:
-        await cq.bot.send_message(
+        await bot.send_message(
             rev["user_id"],
             f"💸 <b>Withdrawal Paid!</b>\n{SEP}\n"
             f"• <b>Ref:</b> <code>{esc(rev['ref'])}</code>\n"
             f"• <b>Amount:</b> <b>{fmt_inr(rev['amount'])}</b>\n"
-            f"• <b>Method:</b> {esc(rev['method'])} (<code>{esc(rev['destination'])}</code>)",
+            f"• <b>Method:</b> {esc(rev['method'])} (<code>{esc(rev['destination'])}</code>){utr_line}",
             parse_mode="HTML",
         )
     except Exception:
         pass
-    await cb_rcvadm_wds(cq)
+    await safe_edit(
+        target,
+        f"✅ Marked <code>{esc(rev['ref'])}</code> as <b>Paid</b>!{utr_line}",
+        KB([B(f"💸 {sc('PAYOUT QUEUE')}", "rcvadm:wds", style="primary")]),
+    )
+
+
+@router.callback_query(F.data.startswith("rcvadm:wpay:"))
+async def cb_rcvadm_wpay(cq: CallbackQuery, state: FSMContext) -> None:
+    if not _is_adm(cq):
+        return await cq.answer("Admins only.", show_alert=True)
+    wid = int(cq.data.split(":", 2)[2])
+    wd = receiver_db.get_withdrawal(wid)
+    if not wd or wd["status"] != "pending":
+        return await cq.answer("Already reviewed.", show_alert=True)
+    await state.set_state(RcvAdminState.payout_utr)
+    await state.update_data(pay_wid=wid)
+    await cq.answer()
+    await safe_edit(
+        cq,
+        f"💸 <b>{sc('CONFIRM PAYOUT')} {esc(wd['ref'])}</b>\n{SEP}\n"
+        f"Send the <b>UTR / TxID</b> confirmation reference (or tap Skip):",
+        KB(
+            [B(f"✅ {sc('SKIP & MARK PAID')}", f"rcvadm:wskip:{wid}", style="success")],
+            [B(f"⬅️ {sc('CANCEL')}", "rcvadm:wds", style="danger")],
+        ),
+    )
+
+
+@router.callback_query(F.data.startswith("rcvadm:wskip:"))
+async def cb_rcvadm_wskip(cq: CallbackQuery, state: FSMContext) -> None:
+    if not _is_adm(cq):
+        return await cq.answer("Admins only.", show_alert=True)
+    wid = int(cq.data.split(":", 2)[2])
+    await state.clear()
+    await cq.answer("✅ Marking paid...")
+    await _do_mark_paid(cq.bot, cq.from_user.id, wid, "", cq)
+
+
+@router.message(RcvAdminState.payout_utr, F.text, ~F.text.startswith("/"))
+async def msg_rcvadm_payout_utr(msg: Message, state: FSMContext) -> None:
+    if not _is_adm(msg):
+        return
+    data = await state.get_data()
+    wid = int(data.get("pay_wid") or 0)
+    await state.clear()
+    await _do_mark_paid(msg.bot, msg.from_user.id, wid, msg.text or "", msg)
 
 
 @router.callback_query(F.data.startswith("rcvadm:wrej:"))
